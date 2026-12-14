@@ -143,8 +143,10 @@ async def test_reappearing_payment_resumes_explanation_without_double_count(db):
     interval = await _interval()
     operation = bq.operation_values(PAYMENT.amount, OperationType.expenditure, 'Тест', T1, None, None, None)
     await bq.explain(OWNER, interval.id, 'reappear', 'expense', 'out', PAYMENT.amount, category, operation)
+    # A completely empty report is suspect. Keep another card so this is a real disappearance.
+    other = replace(PAYMENT, account='TEST***8888', amount=D('500'))
     for payments in ([PAYMENT], [], [PAYMENT]):
-        await sync(*payments)
+        await sync(*payments, other)
         await bq.auto_match(OWNER, settings.to_utc, settings.from_utc)
         await bq.recompute(OWNER, LATER, **TIMING)
         assert (await _interval()).remaining == 0

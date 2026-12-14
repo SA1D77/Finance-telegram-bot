@@ -17,7 +17,10 @@ expected = opening + incoming - outgoing - fees charged on top
   inside the amount already and is not subtracted twice; an unknown placement is tried both ways;
 * a pending payment is tried as debited and as not yet debited; a reversed one as not moved (base) and as
   moved;
-* any reading that fits exactly explains the interval (the reading is named in `reason`);
+* any reading that fits exactly explains the interval (the reading is named in `reason`), except one that needs
+  several reversed payments to have moved: such a sum may fit by chance, so it is `uncertain`;
+* a remainder larger than all disputed sums together (unknown fees, reversed payments) is `unexplained` whatever
+  their reading is: the owner is asked, and `reason` says how inexact the amount is;
 * a completed payment with an unknown direction makes the result `uncertain` (the owner sets the direction
   in /click first); a transfer between own cards is a real movement of this card's balance and counts as
   any payment.
@@ -113,8 +116,10 @@ def _possible_readings(movements: Sequence[Movement]):
 
     Deduplicate equal net movements at every step, rather than enumerating all combinations. If the
     bounded search cannot finish, the caller must stay uncertain instead of guessing a missing payment.
+    Of the readings with the same net movement the one with the fewest reversed payments moved is kept; that
+    number is the last item.
     """
-    readings = {ZERO: (ZERO, ZERO, ZERO, [], ())}
+    readings = {ZERO: (ZERO, ZERO, ZERO, [], (), 0)}
     for m in movements:
         if m.status == 'failed':
             continue
@@ -131,11 +136,13 @@ def _possible_readings(movements: Sequence[Movement]):
         if m.status == 'pending':
             options.append((ZERO, ZERO, ZERO, [], (READINGS['pending'],)))
         next_readings = {}
-        for income, expense, fees, used, notes in readings.values():
+        for income, expense, fees, used, notes, moved in readings.values():
             for inc, out, fee, ids, why in options:
-                total = (income + inc, expense + out, fees + fee, used + ids, tuple(dict.fromkeys(notes + why)))
+                total = (income + inc, expense + out, fees + fee, used + ids, tuple(dict.fromkeys(notes + why)),
+                         moved + (m.status == 'reversed' and bool(ids)))
                 net = total[0] - total[1] - total[2]
-                next_readings.setdefault(net, total)
+                if net not in next_readings or total[-1] < next_readings[net][-1]:
+                    next_readings[net] = total
                 if len(next_readings) > MAX_READINGS:
                     return None
         readings = next_readings
@@ -172,6 +179,7 @@ def reconcile(facts: IntervalFacts, now: datetime, grace: timedelta, boundary: t
     if remaining == 0:
         base.status = 'explained' if facts.explained else 'ok'
         return base
+    by_chance = False
     if has_pending or has_reversed or has_unknown_fee:
         readings = _possible_readings(inside)
         if readings is None:
@@ -179,8 +187,9 @@ def reconcile(facts: IntervalFacts, now: datetime, grace: timedelta, boundary: t
             return base
         target_net = facts.closing - facts.opening - facts.explained
         matching = readings.get(target_net)
-        if matching is not None:
-            inc, out, fee, ids, notes = matching
+        by_chance = matching is not None and matching[-1] > 1
+        if matching is not None and not by_chance:
+            inc, out, fee, ids, notes, _moved = matching
             expected = facts.opening + inc - out - fee
             return IntervalResult(
                 status='explained' if facts.explained else 'ok', incoming=inc, outgoing=out, fees=fee,
@@ -215,12 +224,25 @@ def reconcile(facts: IntervalFacts, now: datetime, grace: timedelta, boundary: t
             base.reason = ('платёж около момента проверки баланса мог попасть в соседний промежуток: '
                            'разница совпадает с его суммой')
             return base
+    if by_chance:
+        base.reason = ('разница совпадает с суммой нескольких отменённых платежей: это может быть случайностью, '
+                       'проверьте их в Click')
+        return base
     if has_pending:
         base.reason = 'есть платежи «в обработке», а разница ими не объясняется'
         return base
     if has_unknown_fee or has_reversed:
-        base.reason = 'неизвестно, включены ли комиссии в суммы' if has_unknown_fee else 'есть отменённые платежи с неясным движением денег'
-        return base
+        disputed = sum((m.amount + (m.fee or ZERO) if m.status == 'reversed' else m.fee for m in inside
+                        if m.status == 'reversed' or (m.status != 'failed' and m.fee and m.fee_included is None)), ZERO)
+        doubts = ['неизвестно, включены ли комиссии в суммы'] if has_unknown_fee else []
+        if has_reversed:
+            doubts.append('есть отменённые платежи с неясным движением денег')
+        why = ' и '.join(doubts)
+        if abs(remaining) <= disputed:
+            base.reason = why
+            return base
+        # No reading of the disputed sums can cover the remainder: something is missing for certain.
+        base.reason = f'сумма может быть неточной (не более чем на {disputed.normalize():f}): {why}'
     base.status = 'unexplained'
     return base
 
