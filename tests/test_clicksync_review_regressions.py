@@ -42,9 +42,28 @@ def test_pending_payments_can_be_debited_independently():
     assert (result.status, result.remaining, result.used) == ('ok', D('0'), [1])
 
 
-def test_unknown_fees_that_do_not_explain_the_balance_stay_uncertain():
-    result = run(facts('940000', [mv(1, '50000', fee='1500')]))
-    assert result.status == 'uncertain'
+@pytest.mark.parametrize('closing,movement,status', [
+    ('948000', mv(1, '50000', fee='1500'), 'uncertain'),            # 500 is within the disputed fee
+    ('878500', mv(1, '50000', fee='1500'), 'unexplained'),          # 70 000 cannot be a fee of 1 500
+    ('970000', mv(1, '50000', status='reversed'), 'uncertain'),
+    ('930000', mv(1, '50000', status='reversed'), 'unexplained'),
+    ('930000', mv(1, '50000', status='pending'), 'uncertain'),
+])
+def test_only_a_remainder_larger_than_the_disputed_sums_is_asked_about(closing, movement, status):
+    result = run(facts(closing, [movement]))
+    assert result.status == status and result.reason
+    assert ('может быть неточной' in result.reason) == (status == 'unexplained')
+
+
+def test_a_sum_of_several_reversed_payments_is_not_taken_for_an_explanation():
+    amounts = ['10000', '15000', '20000', '25000']
+    result = run(facts('955000', [mv(i, a, status='reversed') for i, a in enumerate(amounts)]))
+    assert (result.status, result.remaining) == ('uncertain', D('-45000'))
+    assert 'нескольких отменённых' in result.reason
+    # The same sum made by one payment is preferred to the one made by several, in any order.
+    for order in (['10000', '15000', '25000'], ['25000', '15000', '10000']):
+        result = run(facts('975000', [mv(i, a, status='reversed') for i, a in enumerate(order)]))
+        assert (result.status, result.used) == ('ok', [order.index('25000')])
 
 
 def test_repeated_card_renames_do_not_create_overlapping_intervals():
@@ -182,6 +201,38 @@ async def test_a_recorded_payment_that_vanished_is_asked_about_once():
     await _sync(store, week(TODAY.replace(day=10), rows[:3]))
     assert [f.kind for f in store.findings.values()] == ['missing_from_report']
     assert 'больше не учитывается' in next(iter(store.findings.values())).details
+
+
+async def test_a_payment_shown_without_its_source_id_has_not_vanished():
+    store = FakeStore(start=TODAY.replace(day=10))
+    original = tx('50000', when=datetime(2026, 11, 12, 9, 0), source_id='12345')
+    await _sync(store, week(TODAY.replace(day=10), [original]))
+    record = next(iter(store.rows.values()))
+    record['delivery'] = 'delivered'
+    for _ in range(3):
+        await _sync(store, week(TODAY.replace(day=10), [replace(original, source_id=None)]))
+        assert record.get('missing_at') is None
+    assert len(store.rows) == 1 and store.findings == {}
+
+
+async def test_a_recorded_payment_that_returns_changed_is_asked_about():
+    store = FakeStore(start=TODAY.replace(day=10))
+    rows = _week_rows('100', '200')
+    await _sync(store, week(TODAY.replace(day=10), rows))
+    _rows_by_amount(store)[D('100')]['delivery'] = 'delivered'
+    await _sync(store, week(TODAY.replace(day=10), rows[1:]))
+    await _sync(store, week(TODAY.replace(day=10), [replace(rows[0], status='failed'), rows[1]]))
+    assert _rows_by_amount(store)[D('100')]['missing_at'] is None
+    assert [f.kind for f in store.findings.values()] == ['missing_from_report', 'changed_after_delivery']
+    assert 'missing_at' not in list(store.findings.values())[1].details
+
+
+async def test_an_empty_report_marks_nothing():
+    store = FakeStore(start=TODAY.replace(day=10))
+    await _sync(store, week(TODAY.replace(day=10), _week_rows('100', '200')))
+    result = await _sync(store, week(TODAY.replace(day=10), []))
+    assert all(r.get('missing_at') is None for r in store.rows.values())
+    assert result.periods_incomplete == 1 and [f.kind for f in store.findings.values()] == ['report_shrank']
 
 
 async def test_incomplete_report_marks_nothing():

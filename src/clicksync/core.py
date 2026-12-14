@@ -84,6 +84,7 @@ class IngestPlan:
     inserts: List[Tuple[str, bool, ParsedTx]] = field(default_factory=list)   # (key, ambiguous, tx)
     updates: List[TxUpdate] = field(default_factory=list)
     unchanged: int = 0
+    matched: Set[int] = field(default_factory=set)      # ids of the stored rows this report shows, changed or not
 
 
 _MASK_CHARS = '*•×xX'
@@ -194,6 +195,7 @@ def plan_ingest(existing: Dict[str, StoredTx], transactions: Sequence[ParsedTx],
             taken.add(stored.id)
             if not (tx.source_id is None and stored.source_id and tx.amount == stored.amount):
                 rekey['dedup_key'] = (stored.dedup_key, key)
+        plan.matched.add(stored.id)
         changes: Dict[str, Tuple[Any, Any]] = dict(rekey)
         if tx.status != stored.status and tx.status != 'unknown':
             changes['status'] = (stored.status, tx.status)
@@ -231,12 +233,14 @@ def plan_vanished(plan: IngestPlan, period_rows: Sequence[StoredTx], seen_ids: S
     Such a row was cancelled in Click or replaced by a corrected row that could not be matched to it with
     certainty. It stays stored (and recorded, if it was), but stops counting as a payment: it is not offered for
     recording and not counted in the balance reconciliation. A recorded one becomes a question (needs_review).
-    Returns False, marking nothing, when so many rows vanished that the report itself is suspect.
+    Returns False, marking nothing, when the report itself is suspect: so many rows vanished, or it is empty
+    although the period had payments.
     """
-    updated = {u.stored.id for u in plan.updates}
+    shown = seen_ids | plan.matched     # a row may be matched without its key (the source's id not printed this time)
     gone = [row for row in period_rows
-            if row.id not in seen_ids and row.id not in updated and row.missing_at is None and row.occurred_at]
-    if len(gone) > max(VANISH_LIMIT, len(period_rows) // 2):
+            if row.id not in shown and row.missing_at is None and row.occurred_at]
+    empty = not shown and not plan.inserts
+    if len(gone) > max(VANISH_LIMIT, len(period_rows) // 2) or (gone and empty):
         return False
     for row in gone:
         plan.updates.append(TxUpdate(stored=row, changes={'missing_at': (None, now)},

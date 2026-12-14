@@ -111,12 +111,14 @@ def _findings(report: PeriodReport, plan: IngestPlan) -> List[Finding]:
     findings: List[Finding] = []
     label = _period_label(report)
     for update in plan.updates:
-        if not update.needs_review or 'missing_at' in update.changes:
+        # A row shown again may have changed meanwhile: only the mark itself is not a change to ask about.
+        changes = {name: change for name, change in update.changes.items() if name != 'missing_at'}
+        if not update.needs_review or not changes:
             continue
-        changed = ', '.join(sorted(update.changes))
+        changed = ', '.join(sorted(changes))
         findings.append(Finding(
             kind='changed_after_delivery', transaction_id=update.stored.id,
-            fingerprint=fingerprint('changed', update.stored.id, sorted((k, str(v[1])) for k, v in update.changes.items())),
+            fingerprint=fingerprint('changed', update.stored.id, sorted((k, str(v[1])) for k, v in changes.items())),
             details=f'Операция уже записана в учёт, но в отчёте за {label} у неё изменилось: {changed}.'))
 
     if report.opening_balance is not None or report.closing_balance is not None:
