@@ -58,7 +58,7 @@ class BotMessage:
 class Port(Protocol):
     """The Telegram side: the chat with the source bot as seen by the owner's account."""
 
-    async def send(self, text: str) -> None:
+    async def send(self, text: str) -> Optional[int]:
         ...
 
     async def recent(self, limit: int = 8) -> List[BotMessage]:
@@ -173,18 +173,23 @@ class ClickAdapter:
         """
         before = await self._latest_id()
         await self.sleep(self.step_delay)
-        await self.port.send(self.profile.balance_command)
-        message = await self._wait(lambda m: m.id > before and is_balance_reply(m.text))
+        sent_id = await self.port.send(self.profile.balance_command)
+        # The most recent chat item may have been outgoing and filtered out by the port.
+        # Use Telegram's actual command ID as the lower bound for this request.
+        after = max(before, sent_id or 0)
+        message = await self._wait(lambda m: m.id > after and is_balance_reply(m.text))
         if message is None:
             raise SyncError(f'Click не ответил на {self.profile.balance_command}.')
-        settled = message
+        settled_text = message.text
         for _attempt in range(3):
             await self.sleep(1.0)
             again = next((m for m in await self.port.recent() if m.id == message.id), None)
-            if again is None or again.text == settled.text:
-                break
-            settled = again
-        return parse_balance_reply(settled.text), settled.id
+            if again is None:
+                raise SyncError('Ответ Click исчез. Повторите проверку баланса.')
+            if again.text == settled_text:
+                return parse_balance_reply(settled_text), message.id
+            settled_text = again.text
+        raise SyncError('Click ещё обновляет остаток. Повторите проверку баланса.')
 
     # --- Reports ---------------------------------------------------------------------------
 

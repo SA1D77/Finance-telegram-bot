@@ -13,14 +13,17 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+from accounting.matching import lock_owner
 from accounting.models import Accounting, OperationType
+from config import BASE_CURRENCY
 from middleware import service
+from user.models import User
 from timeutils import utc_now
 from .balance import BalanceReply
 from .balance_recon import (ZERO, IntervalFacts, Movement, Snap, card_problem, explanation_effect, match_candidates,
                             pair_snapshots, reconcile)
 from .models import (BalanceExplanation, BalanceInterval, BalanceIntervalAudit, BalanceObservation, BalanceSnapshot,
-                     ExplanationMatch, SourceTransaction, SyncPeriod, SyncState)
+                     CardOpening, ExplanationMatch, SourceTransaction, SyncPeriod, SyncState)
 from .core import fingerprint
 from .queries import SOURCE, _audit, _session, _set_state
 
@@ -49,13 +52,18 @@ async def request_balance(user_id: int) -> None:
     await _set_state(user_id, balance_requested=True)
 
 
-async def mark_balance(user_id: int, error: Optional[str]) -> None:
+async def mark_balance(user_id: int, error: Optional[str]) -> bool:
     now = utc_now()
     values: Dict[str, Any] = {'balance_requested': False, 'last_balance_at': now,
                               'last_balance_error': error[:255] if error else None}
     if not error:
         values['last_balance_ok_at'] = now
-    await _set_state(user_id, **values)
+    # A manual request can arrive while the scheduled command is in flight.
+    async with _session() as session, session.begin():
+        where = and_(SyncState.user_id == user_id, SyncState.source == SOURCE)
+        requested = await session.scalar(select(SyncState.balance_requested).where(where).with_for_update())
+        await session.execute(update(SyncState).where(where).values(**values))
+        return bool(requested)
 
 
 async def claim_review(user_id: int, today: date) -> Optional[date]:
@@ -85,6 +93,7 @@ async def save_observation(user_id: int, requested_at: datetime, observed_at: da
                            reply: BalanceReply) -> int:
     """The accepted reply as snapshots: the aggregate per currency (kind 'total') and each card."""
     async with _session() as session, session.begin():
+        await lock_owner(session, user_id)  # serialize new observations with confirmation of a starting point
         observation_id = (await session.execute(
             insert(BalanceObservation).values(user_id=user_id, source=SOURCE, requested_at=requested_at,
                                               observed_at=observed_at, message_id=message_id, status='ok')
@@ -112,7 +121,7 @@ async def latest_balances(user_id: int) -> Tuple[Optional[datetime], List[Balanc
     last = (await service._execute_select_command(
         select(BalanceObservation).where(BalanceObservation.user_id == user_id, BalanceObservation.source == SOURCE,
                                          BalanceObservation.status == 'ok')
-        .order_by(BalanceObservation.observed_at.desc()).limit(1)))
+        .order_by(BalanceObservation.observed_at.desc(), BalanceObservation.id.desc()).limit(1)))
     if not last:
         return None, []
     snapshots = await service._execute_select_command(
@@ -263,8 +272,36 @@ async def recompute(user_id: int, now: datetime, grace: timedelta, boundary: tim
 
 # --- Explanations --------------------------------------------------------------------------------------------
 
+def _existing_entries(interval):
+    """Exact amount and sign in the base currency. Never offer another card's or an already linked entry."""
+    uid = interval.user_id
+    operation_type = OperationType.income if interval.remaining > 0 else OperationType.expenditure
+    linked = select(SourceTransaction.id).where(SourceTransaction.accounting_id == Accounting.id).exists()
+    explained = select(BalanceExplanation.id).where(BalanceExplanation.accounting_id == Accounting.id).exists()
+    return select(Accounting).where(
+        Accounting.user_id == uid, Accounting.created_at > interval.start_at, Accounting.created_at <= interval.end_at,
+        Accounting.operation_type == operation_type, Accounting.quantity == abs(interval.remaining),
+        or_(Accounting.card_last4 == interval.last4, Accounting.card_last4.is_(None)), ~linked, ~explained,
+        select(User.id).where(User.id == uid, func.coalesce(func.nullif(User.currency, ''), BASE_CURRENCY) == interval.currency).exists())
+
+
+async def existing_entries(interval, operation_id=None):
+    if not interval or not interval.last4 or interval.status != 'unexplained' or not interval.remaining:
+        return []
+    statement = _existing_entries(interval)
+    if operation_id:
+        statement = statement.where(Accounting.id == operation_id)
+    return list(await service._execute_select_command(statement.order_by(Accounting.created_at.desc(), Accounting.id).limit(10)))
+
+
+def entry_token(interval, entry):
+    return fingerprint(interval.user_id, interval.id, interval.remaining, interval.computed_at, entry.id,
+                       entry.created_at, entry.quantity, entry.category_id, entry.card_last4, entry.comment)[:14]
+
+
 async def explain(user_id: int, interval_id: int, token: str, kind: str, direction: str, amount: Decimal,
-                  category_id: Optional[int] = None, operation: Optional[Dict[str, Any]] = None) -> str:
+                  category_id: Optional[int] = None, operation: Optional[Dict[str, Any]] = None, *,
+                  existing_id: Optional[uuid.UUID] = None) -> str:
     """Stores the owner's explanation (and the accounting operation, when `operation` is given) atomically.
 
     'ok'; 'duplicate' when this token was confirmed before (nothing new is written); 'too_much' when the amount
@@ -274,8 +311,11 @@ async def explain(user_id: int, interval_id: int, token: str, kind: str, directi
     if amount <= 0 or direction not in ('in', 'out'):
         return 'too_much'
     async with _session() as session, session.begin():
+        if not await lock_owner(session, user_id):
+            return 'stale'
         interval = (await session.execute(
-            select(BalanceInterval).where(BalanceInterval.id == interval_id, BalanceInterval.user_id == user_id)
+            select(BalanceInterval).where(BalanceInterval.id == interval_id, BalanceInterval.user_id == user_id,
+                                          BalanceInterval.source == SOURCE)
             .with_for_update())).scalar()
         if interval is None:
             return 'stale'
@@ -289,7 +329,15 @@ async def explain(user_id: int, interval_id: int, token: str, kind: str, directi
         if (remaining > 0) != (signed > 0) or abs(signed) > abs(remaining):
             return 'too_much'
         operation_id = None
-        if operation is not None:
+        if existing_id is not None:
+            if (operation or interval.status != 'unexplained' or not interval.last4 or signed != remaining or
+                    kind != ('income' if direction == 'in' else 'expense')):
+                return 'stale'
+            entry = await session.scalar(_existing_entries(interval).where(Accounting.id == existing_id).with_for_update())
+            if entry is None or token != entry_token(interval, entry):
+                return 'stale'
+            operation_id, category_id = entry.id, entry.category_id
+        elif operation is not None:
             operation_id = explanation_operation_id(user_id, token)
             await session.execute(insert(Accounting).values(id=operation_id, user_id=user_id, category_id=category_id,
                                                             **operation))
@@ -435,7 +483,15 @@ async def explanation_candidates(user_id: int, transaction_id: int, boundary: ti
 # --- What the bot shows --------------------------------------------------------------------------------------
 
 def _askable(user_id: int, now: datetime):
-    return and_(BalanceInterval.user_id == user_id, BalanceInterval.source == SOURCE,
+    # Retain all history, but a new starting point settles older questions on this particular card.
+    current = (select(CardOpening.snapshot_id).where(
+        CardOpening.user_id == user_id, CardOpening.source == SOURCE, CardOpening.revoked_at.is_(None))
+        .order_by(CardOpening.id.desc()).limit(1).scalar_subquery())
+    before_start = select(BalanceSnapshot.id).where(
+        BalanceSnapshot.id == current, BalanceSnapshot.user_id == user_id,
+        BalanceSnapshot.source == SOURCE, BalanceSnapshot.card == BalanceInterval.card,
+        BalanceSnapshot.currency == BalanceInterval.currency, BalanceSnapshot.observed_at >= BalanceInterval.end_at).exists()
+    return and_(BalanceInterval.user_id == user_id, BalanceInterval.source == SOURCE, ~before_start,
                 BalanceInterval.status == 'unexplained', BalanceInterval.unresolved.is_(False),
                 or_(BalanceInterval.snoozed_until.is_(None), BalanceInterval.snoozed_until <= now))
 

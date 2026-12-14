@@ -26,7 +26,7 @@ from money import current_currency
 from telegram import buttons
 from telegram.validation import checked_amount
 from timeutils import format_local, utc_now
-from . import balance_handlers, balance_queries, batch_handlers, queries, settings
+from . import balance_handlers, balance_queries, batch_handlers, card_handlers, queries, settings
 from .balance_texts import money
 from .reconcile import balance_check, consolidated, totals_by_account
 from .texts import amount, discrepancy_text, tx_card, tx_line
@@ -37,6 +37,7 @@ router.message.filter(F.from_user.id == OWNER_ID)
 router.callback_query.filter(F.from_user.id == OWNER_ID)
 router.include_router(balance_handlers.router)
 router.include_router(batch_handlers.router)
+router.include_router(card_handlers.router)
 
 ALIVE = timedelta(minutes=3)
 
@@ -113,6 +114,7 @@ async def _status() -> tuple:
          _button('⚖️ Сверка', 'cs:rec')],
         [_button('📦 По продавцам', 'cg:list:0')] if pending >= 2 else [],
         [_button(f'❗ Вопросы ({questions})', 'cs:d'), _button('📤 Экспорт', 'cs:x')],
+        [_button('💳 Моя карта и стартовый остаток', 'ca:home')],
         [_button('💳 Проверить баланс', 'cb:now'), _button(f'⚖️ Баланс карт ({asked})' if asked else '⚖️ Баланс карт', 'cb:list')],
     ]
     return '\n'.join(lines), _markup(*[row for row in rows if row])

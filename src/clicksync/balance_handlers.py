@@ -4,6 +4,8 @@ Nothing is recorded without a confirmation; the confirmation carries a one-time 
 (or a click after a restart) never records twice.
 """
 import secrets
+from html import escape
+from uuid import UUID
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Optional
@@ -110,6 +112,7 @@ async def overview():
         if interval.remaining:
             label += f' {sign}{money(abs(interval.remaining), interval.currency)}'
         rows.append([_button(label[:60], f'cb:v:{interval.id}')])
+    rows.append([_button('📌 Сверить карту с учётом', 'ca:home')])
     rows.append([_button('💳 Проверить баланс', 'cb:now')])
     rows.append([_button('⬅️ К синхронизации', 'cs:home')])
     return '\n'.join(lines), _markup(*rows)
@@ -142,6 +145,8 @@ async def _interval_view(interval_id: int, note: Optional[str] = None):
     if note:
         text = note + '\n\n' + text
     rows = []
+    if interval.status == 'unexplained' and interval.remaining and interval.currency == current_currency():
+        rows.append([_button('🔗 Уже есть в истории', f'cb:have:{interval.id}')])
     if interval.status in ('unexplained', 'uncertain') and interval.remaining:
         kinds = kinds_for(interval.remaining)
         rows += [[_button(label, f'cb:k:{interval.id}:{SHORT[kind]}') for kind, label in kinds[i:i + 2]]
@@ -162,6 +167,57 @@ async def view(callback_query: types.CallbackQuery, state: FSMContext):
     text, markup = await _interval_view(ids[0])
     await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
+
+
+@router.callback_query(F.data.regexp(r'^cb:have:[0-9]{1,10}$'))
+async def existing_menu(callback: types.CallbackQuery):
+    interval_id = int(callback.data.split(':')[-1])
+    interval = await balance_queries.get_interval(OWNER_ID, interval_id)
+    entries = await balance_queries.existing_entries(interval)
+    rows = [[_button(f"{_local(op.created_at):%d.%m %H:%M} · {op.comment or 'без комментария'}"[:60],
+                     f'cb:entry:{interval_id}:{op.id.hex}')] for op in entries]
+    text = ('Выберите уже записанную операцию. Совпадают сумма, направление и период.'
+            if rows else 'В этом промежутке нет свободных записей на всю оставшуюся сумму.')
+    rows.append([_button('⬅️ К вопросу', f'cb:v:{interval_id}')])
+    await callback.answer()
+    await edit_text(callback.message, text=text, reply_markup=_markup(*rows))
+
+
+@router.callback_query(F.data.regexp(r'^cb:entry:[0-9]{1,10}:[a-f0-9]{32}$'))
+async def existing_preview(callback: types.CallbackQuery):
+    _, _, value, operation = callback.data.split(':')
+    interval = await balance_queries.get_interval(OWNER_ID, int(value))
+    entries = await balance_queries.existing_entries(interval, UUID(operation))
+    if not entries:
+        await callback.answer('Данные изменились. Откройте вопрос заново.', show_alert=True)
+        return
+    entry = entries[0]
+    token = balance_queries.entry_token(interval, entry)
+    direction = 'Поступление' if entry.operation_type == OperationType.income else 'Списание'
+    text = (f'Связать с картой {card_name(interval.last4)}?\n{direction} · {money(entry.quantity, interval.currency)}'
+            f'\n{_local(entry.created_at):%d.%m.%Y %H:%M} · {escape(entry.comment or "без комментария")}'
+            '\n\nБот использует эту запись без повторного начисления или списания.')
+    await callback.answer()
+    await edit_text(callback.message, text=text, reply_markup=_markup(
+        [_button('✅ Связать запись', f'cb:b:{interval.id}:{operation}:{token}')],
+        [_button('Отмена', f'cb:v:{interval.id}')]))
+
+
+@router.callback_query(F.data.regexp(r'^cb:b:[0-9]{1,10}:[a-f0-9]{32}:[a-f0-9]{14}$'))
+async def existing_confirm(callback: types.CallbackQuery):
+    _, _, value, operation, token = callback.data.split(':')
+    interval = await balance_queries.get_interval(OWNER_ID, int(value))
+    if interval is None or not interval.remaining:
+        await callback.answer('Вопрос уже закрыт.', show_alert=True)
+        return
+    incoming = interval.remaining > 0
+    result = await balance_queries.explain(OWNER_ID, interval.id, token, 'income' if incoming else 'expense',
+                                           'in' if incoming else 'out', abs(interval.remaining), existing_id=UUID(operation))
+    note = ('✅ Связано с записью из истории.' if result == 'ok' else
+            'Данные изменились. Проверьте промежуток заново.')
+    text, markup = await _interval_view(interval.id, note)
+    await callback.answer()
+    await edit_text(callback.message, text=text, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith('cb:u:') | F.data.startswith('cb:s:'))
@@ -277,7 +333,9 @@ async def _operation(interval, kind: str, value: Decimal) -> Optional[dict]:
     end = _local(interval.end_at)
     original_amount = original_currency = rate = None
     quantity = checked_amount(value)
-    if interval.currency and base and interval.currency != base and currencies_active():
+    if interval.currency and base and interval.currency != base:
+        if not currencies_active():
+            return None
         try:
             rate = await get_rate(interval.currency, base, end.date(), datetime.now(settings.zone()).date())
         except RateUnavailable:

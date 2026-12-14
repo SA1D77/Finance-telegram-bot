@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 from typing import Awaitable, Callable, Dict, Optional, Tuple
 
 from config import OWNER_ID, TELEGRAM
-from . import balance_queries, queries, settings
+from . import balance_queries, card_ledger, card_ui, queries, settings
 from .balance import BalanceRejected
 from .balance_texts import balances_text, card_name, review_text
 from .clickuz import ClickAdapter
@@ -141,20 +141,54 @@ async def check_balance(user_id: int, adapter_factory: Callable[[], Awaitable[Cl
     except Exception as failure:
         logger.exception('Balance check failed')
         error = f'внутренняя ошибка: {type(failure).__name__}'
-    await balance_queries.mark_balance(user_id, error)
+    manual = await balance_queries.mark_balance(user_id, error) or manual
     if error and (manual or previous is None or previous.last_balance_error != error):
         await notify(f'⚠️ Проверка баланса Click не удалась: {error}', None)
     if stored:
-        counts = await refresh_intervals(user_id)
-        if manual:
-            observed_at, snapshots = await balance_queries.latest_balances(user_id)
-            text = balances_text(observed_at, snapshots, settings.from_utc)
-            questions = len(await balance_queries.open_intervals(user_id, utc_now()))
-            text += f'\n\nНеясных изменений баланса: {questions}.' if questions else '\n\nНеясных изменений нет.'
-            if counts.get('waiting'):
-                text += f' Ждут отчёта Click: {counts["waiting"]}.'
-            await notify(text, {'inline_keyboard': [[{'text': '⚖️ Баланс карт', 'callback_data': 'cb:list'}]]})
+        try:
+            counts = await refresh_intervals(user_id)
+        except Exception as failure:
+            # A valid bank reply must remain available even if historical reconciliation failed.
+            logger.warning('Card reconciliation failed: %s', type(failure).__name__)
+            if manual:
+                when, snapshots = await balance_queries.latest_balances(user_id)
+                text = balances_text(when, snapshots, settings.from_utc)
+                await notify(text + '\n\n⚠️ Остаток получен, сверку завершить не удалось. Повторите /balance.', None)
+        else:
+            await _card_result(user_id, notify, manual, counts)
     return stored
+
+
+async def _card_result(user_id, notify, manual, counts):
+    observed_at, snapshots = await balance_queries.latest_balances(user_id)
+    key = None
+    if snapshots:
+        check = await card_ledger.compare(user_id)
+        key = await card_ledger.claim_notice(user_id, check, utc_now())
+        if not manual and not key:
+            return
+        text, markup = card_ui.report(check, prompt=bool(key))
+        if not check.cards:
+            text = balances_text(observed_at, snapshots, settings.from_utc) + '\n\n' + text
+    elif manual:
+        text = balances_text(observed_at, snapshots, settings.from_utc)
+        markup = {'inline_keyboard': [[card_ui.button('⚖️ Баланс карт', 'cb:list')]]}
+    else:
+        return
+    if manual:
+        questions = len(await balance_queries.open_intervals(user_id, utc_now()))
+        if questions:
+            text += f'\n\nНеясных изменений баланса · {questions}'
+        elif not snapshots:
+            text += '\n\nНеясных изменений нет.'
+        if counts.get('waiting'):
+            text += f'\nЖдут отчёта Click · {counts["waiting"]}'
+    sent = False
+    try:
+        sent = await notify(text, markup)
+    finally:
+        if key and not sent:
+            await card_ledger.release_notice(user_id, key)
 
 
 async def send_review(user_id: int, notify: Notifier, today: date) -> bool:
@@ -294,6 +328,10 @@ async def _poll(client, adapter_factory, notify, review_at):
         try:
             await queries.ensure_state(OWNER_ID)
             state = await queries.get_state(OWNER_ID)
+            if state and state.balance_requested:
+                # A manual check should not wait behind a multi-month payment import.
+                await check_balance(OWNER_ID, adapter_factory, notify)
+                state = await queries.get_state(OWNER_ID)
             if is_due(state, utc_now(), settings.INTERVAL_MINUTES):
                 today = datetime.now(settings.zone()).date()
                 result = await run_once(OWNER_ID, adapter_factory, notify, today, await _user_currency(OWNER_ID))

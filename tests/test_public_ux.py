@@ -163,6 +163,7 @@ async def test_rates_and_balance_in_dollars_and_euros(harness, monkeypatch):
         return D('12650000')
 
     monkeypatch.setattr(settings_handlers, 'get_rate', rate)
+    monkeypatch.setattr(main_handlers, 'FEATURE_CLICK_SYNC', False)  # stand-alone ledger without the owner card
     monkeypatch.setattr(main_handlers, '_get_balance', balance)
 
     await harness.feed(make_callback('rates'))
@@ -184,6 +185,7 @@ async def test_balance_without_rates_still_shows_amount(harness, monkeypatch):
         return D('500')
 
     monkeypatch.setattr(settings_handlers, 'get_rate', down)
+    monkeypatch.setattr(main_handlers, 'FEATURE_CLICK_SYNC', False)  # stand-alone ledger without the owner card
     monkeypatch.setattr(main_handlers, '_get_balance', balance)
 
     await harness.feed(make_message('📊 Баланс'))

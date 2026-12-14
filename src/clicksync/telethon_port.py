@@ -56,8 +56,9 @@ class TelethonPort:
     async def start(self) -> None:
         self.entity = await self.client.get_input_entity(self.bot_username)
 
-    async def send(self, text: str) -> None:
-        await self.client.send_message(self.entity, text)
+    async def send(self, text: str) -> int:
+        message = await self.client.send_message(self.entity, text)
+        return message.id
 
     async def recent(self, limit: int = 8) -> List[BotMessage]:
         messages = await self.client.get_messages(self.entity, limit=limit)

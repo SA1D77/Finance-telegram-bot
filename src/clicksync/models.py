@@ -115,6 +115,8 @@ class SyncState(Base):
     last_balance_at = Column(TIMESTAMP, nullable=True)          # last attempt, UTC
     last_balance_ok_at = Column(TIMESTAMP, nullable=True)
     last_balance_error = Column(String(255), nullable=True)
+    card_notice = Column(String(64), nullable=True)   # fingerprint of the last owner question
+    card_snoozed_until = Column(TIMESTAMP, nullable=True)
     last_review_on = Column(Date, nullable=True)                # local date of the last daily review sent
 
 
@@ -179,6 +181,20 @@ class BalanceSnapshot(Base):
     currency = Column(String(8), nullable=False)
     amount = Column(SOURCE_MONEY, nullable=False)
     observed_at = Column(TIMESTAMP, nullable=False)      # UTC, copied from the observation
+
+
+class CardOpening(Base):
+    """Owner-confirmed card starting point. Never part of income, expenses or monthly turnover."""
+    __tablename__ = 'card_openings'
+    __table_args__ = (Index('ix_card_openings_owner', 'user_id', 'source', 'id'),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(BigInteger, ForeignKey(User.id), nullable=False)
+    source = Column(String(16), nullable=False)
+    snapshot_id = Column(Integer, ForeignKey(BalanceSnapshot.id), nullable=False)
+    previous_estimate = Column(SOURCE_MONEY, nullable=False)
+    confirmed_at = Column(TIMESTAMP, nullable=False)
+    revoked_at = Column(TIMESTAMP, nullable=True)
 
 
 class BalanceInterval(Base):

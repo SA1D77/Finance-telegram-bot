@@ -3,7 +3,7 @@
 [![Tests](https://github.com/SA1D77/Finance-telegram-bot/actions/workflows/ci.yaml/badge.svg)](https://github.com/SA1D77/Finance-telegram-bot/actions/workflows/ci.yaml)
 [![GitHub license](https://img.shields.io/github/license/SA1D77/Finance-telegram-bot.svg)](LICENSE)
 
-**[Личный учёт и план до зарплаты](PERSONAL_RU.md)** · `/payday` рассчитывает лимит на день по учёту или одной карте. В `/click` можно проверять покупки по продавцам и отменять запись группы.
+**[Личный учёт и план до зарплаты](PERSONAL_RU.md)** · `/balance` запрашивает остаток из Click и сверяет его с операциями выбранной карты. Команда `/payday` рассчитывает лимит на день по учёту или одной карте. В `/click` можно проверять покупки по продавцам и отменять запись группы.
 
 Manage your finances with ease with the help of the telegram bot **Finance Control**! This bot provides you with convenient tools for creating personalized categories, adding income 💰 and expenses 💸, as well as viewing reports in the form of tables 📊 and pie charts 📈.
 

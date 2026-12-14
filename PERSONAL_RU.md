@@ -2,6 +2,10 @@
 
 Ветка `codex/finance-personal` основана на [версии 2d7e714 из PR №7](https://github.com/SA1D77/Finance-telegram-bot/commit/2d7e71412713326bf35651691fcb65341154645a). Интерфейс `/payday` и `/click` предназначен для владельца и работает на русском языке.
 
+## Если остаток на карте отличается от учёта
+
+В личном чате отправьте **/balance**. После ответа Click выберите свою карту и проверьте сумму. Для расхождения, которое было ещё до начала учёта, выберите **«Начать с остатка Click» → «Подтвердить остаток»**. История, доходы и расходы сохранятся. [Как работает сверка с банковским ботом](CLICK.md#если-сумма-в-боте-отличается-от-остатка-на-карте).
+
 ## Как проверить свой лимит
 
 1. Откройте в личном чате **/payday** и выберите обычное число выплаты. Для 31-го числа в коротком месяце бот возьмёт последний день.
@@ -52,7 +56,7 @@
 
 ```bash
 python -m pytest -q -rs tests/test_finance_review.py
-python -m pytest -q -rs tests/test_personal_import.py tests/test_personal_plan.py
+python -m pytest -q -rs tests/test_personal_import.py tests/test_personal_plan.py tests/test_card_ledger.py
 python -m pytest -q -rs
 flake8 ./
 ```

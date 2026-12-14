@@ -43,6 +43,7 @@ async def set_commands(bot: Bot) -> None:
     owner_commands = [BotCommand(command=name, description=text) for name, text in zip(COMMAND_NAMES, COMMANDS['ru'])]
     owner_commands.append(BotCommand(command='payday', description='До зарплаты и лимит на день'))
     if FEATURE_CLICK_SYNC:
+        owner_commands.append(BotCommand(command='balance', description='Запросить остаток карты в Click'))
         owner_commands.append(BotCommand(command='click', description='Платежи и баланс Click'))
     owner_commands.append(BotCommand(command='backup', description='Резервная копия сейчас'))
     await bot.set_my_commands(owner_commands, scope=BotCommandScopeChat(chat_id=OWNER_ID))
