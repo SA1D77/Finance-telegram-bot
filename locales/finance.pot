@@ -1271,3 +1271,114 @@ msgstr ""
 #: src/statements
 msgid "Нашёл платежей: {count}. Выберите категорию для каждого."
 msgstr ""
+
+#, python-brace-format
+msgid "Больше всего · {name} · {amount} ({share})"
+msgstr ""
+
+#, python-brace-format
+msgid "Всего <b>{amount}</b> · операций {n}"
+msgstr ""
+
+#, python-brace-format
+msgid "До конца месяца, включая сегодня · {days} дн."
+msgstr ""
+
+#, python-brace-format
+msgid "Доходы минус расходы · {amount}"
+msgstr ""
+
+msgid "За прошлый период расходов в учёте нет."
+msgstr ""
+
+#, python-brace-format
+msgid "Изменение · {amount}"
+msgstr ""
+
+#, python-brace-format
+msgid "Итог за период · {amount}"
+msgstr ""
+
+msgid "Нажмите на категорию, чтобы увидеть операции."
+msgstr ""
+
+msgid "Общий бюджет исчерпан."
+msgstr ""
+
+#, python-brace-format
+msgid "Ориентир в день · {amount}"
+msgstr ""
+
+#, python-brace-format
+msgid "Остаток бюджета · {amount}"
+msgstr ""
+
+msgid "По записям этого месяца свободного дохода нет."
+msgstr ""
+
+#, python-brace-format
+msgid "Прогноз при таком темпе · {amount}"
+msgstr ""
+
+msgid "Расчёт по записям за месяц. Остаток карты смотрите в «Балансе»."
+msgstr ""
+
+#, python-brace-format
+msgid "С начала месяца по {day}"
+msgstr ""
+
+msgid "Сначала крупные"
+msgstr ""
+
+msgid "Сначала новые"
+msgstr ""
+
+msgid "Текущий месяц"
+msgstr ""
+
+#, python-brace-format
+msgid "операций {n}"
+msgstr ""
+
+msgid "↓ По дате"
+msgstr ""
+
+msgid "↓ По сумме"
+msgstr ""
+
+msgid "↩️ К итогам месяца"
+msgstr ""
+
+msgid "💰 Источники дохода"
+msgstr ""
+
+msgid "💰 Поступления"
+msgstr ""
+
+msgid "💸 К расходам"
+msgstr ""
+
+msgid "💸 Категории расходов"
+msgstr ""
+
+msgid "📅 Итоги месяца"
+msgstr ""
+
+msgid "📅 План до конца месяца"
+msgstr ""
+
+#, python-brace-format
+msgid "📊 Расходы за первые {days} дн."
+msgstr ""
+
+msgid "📊 Сравнить"
+msgstr ""
+
+msgid "🔄 Обновить"
+msgstr ""
+
+msgid "🧾 Операции"
+msgstr ""
+
+msgid "🧾 Расходы"
+msgstr ""

@@ -84,3 +84,14 @@ def test_parse_date_range(text, since, until):
 ])
 def test_parse_date_range_rejects(text):
     assert parse_date_range(text, NOW) is None
+
+
+@pytest.mark.parametrize('year, month, expected', [(2026, 3, 28), (2024, 3, 29), (2026, 1, 31), (2026, 11, 30)])
+def test_compare_equally_long_local_periods(year, month, expected):
+    from analytics.period import Period
+    period = Period(year, month, datetime(2027, 1, 31, tzinfo=LOCAL_TZ))
+    length, old, current = period.comparison()
+    assert length == (old[1] - old[0]).days == (current[1] - current[0]).days == expected
+    assert old[0].hour == current[0].hour == 19
+    if month == 1:
+        assert period.previous.label == '12.2025'

@@ -12,18 +12,21 @@ from aiogram import F, Router, types
 from aiogram.filters import Command, StateFilter
 from aiogram.types import FSInputFile
 
+from clicksync.ui import edit_text
 from config import FEATURE_BUDGETS
 from money import fmt
 from i18n import _, __, i18n
 from report.headers import EXPENDITURE, INCOME
-from timeutils import days_in_month, format_local, local_now, month_range, shift_month
-from . import metrics
+from timeutils import local_now, month_range, shift_month
+from . import metrics, pages
+from .pages import button, screen
+from .period import Period
 from .charts import draw_monthly, months_between
-from .service import expenses_by_category, largest_expenses, monthly_totals, totals
+from .service import expenses_by_category, monthly_totals, totals
 
 router = Router(name='analytics')
 
-_MONTH_RE = re.compile(r'^(\d{4})-(\d{2})$')
+_MONTH_RE = re.compile(r'^([0-9]{4})-([0-9]{2})$')
 DYNAMICS_MONTHS = 12
 
 
@@ -32,7 +35,7 @@ def _month_label(year: int, month: int) -> str:
 
 
 def _parse_month(raw: str) -> Optional[Tuple[int, int]]:
-    match = _MONTH_RE.match(raw)
+    match = _MONTH_RE.fullmatch(raw)
     if not match:
         return None
     year, month = int(match.group(1)), int(match.group(2))
@@ -44,10 +47,6 @@ def _parse_month(raw: str) -> Optional[Tuple[int, int]]:
     return year, month
 
 
-def _signed(value: Decimal) -> str:
-    return f'+{value}' if value > 0 else str(value)
-
-
 async def _overall_budget_left(user_id: int) -> Optional[Decimal]:
     if not FEATURE_BUDGETS:
         return None
@@ -57,82 +56,75 @@ async def _overall_budget_left(user_id: int) -> Optional[Decimal]:
 
 
 async def render(user_id: int, year: int, month: int) -> Tuple[str, types.InlineKeyboardMarkup]:
-    now = local_now()
-    current = (year, month) == (now.year, now.month)
-    since, until = month_range(year, month)
-    prev_year, prev_month = shift_month(year, month, -1)
-    prev_since, prev_until = month_range(prev_year, prev_month)
+    period = Period(year, month, local_now())
+    income, expense = await totals(user_id, *period.window())
+    lines = [_('📈 Аналитика · {month}').format(month=period.label)]
+    if period.current:
+        lines.append(_('С начала месяца по {day}').format(day=period.now.strftime('%d.%m')))
+    if income or expense:
+        lines += ['', _('💰 Доходы: {amount}').format(amount=fmt(income)),
+                  _('💸 Расходы: {amount}').format(amount=fmt(expense)),
+                  '<b>' + _('Итог за период · {amount}').format(amount=fmt(income - expense, signed=True)) + '</b>']
+        if expense:
+            lines += ['', _('📆 Средний расход в день: {amount}').format(
+                amount=fmt(metrics.average_per_day(expense, period.elapsed)))]
+            categories = await expenses_by_category(user_id, *period.window())
+            if categories:
+                name, amount = max(categories, key=lambda r: (r[1], r[0]))
+                lines.append(_('Больше всего · {name} · {amount} ({share})').format(
+                    name=escape(pages.name(pages.short(name, 32))), amount=fmt(amount),
+                    share=pages.percent(metrics.percent(amount, expense))))
+    else:
+        lines.extend(['', _('Операций нет.')])
 
-    income, expense = await totals(user_id, since, until)
-    total_days = days_in_month(year, month)
-    elapsed = now.day if current else total_days
+    key = period.key
+    nav = []
+    if (year, month) > (2000, 1):
+        nav.append(button(f'◀ {period.previous.label}', f'm:{period.previous.key}'))
+    if not period.current:
+        nxt = Period(*shift_month(year, month, 1), period.now)
+        if not nxt.current:
+            nav.append(button(_('Текущий месяц'), f'm:{period.now:%Y-%m}'))
+        nav.append(button(f'{nxt.label} ▶', f'm:{nxt.key}'))
+    else:
+        nav.append(button(_('🔄 Обновить'), f'm:{key}'))
+    rows = [[button(_('🗂 Категории'), f'cats:{key}:0'), button(_('🧾 Операции'), f'largest:{key}:0')],
+            [button(_('📊 Сравнить'), f'compare:{key}:0'),
+             button(_('📅 План до конца месяца') if period.current else _('📅 Итоги месяца'), f'plan:{key}:0')],
+            [button(_('📊 Динамика за 12 месяцев'), f'dyn:{key}')], nav]
+    return screen(lines, rows)
 
-    lines = [_('📈 Аналитика · {month}').format(month=_month_label(year, month)), '',
+
+async def plan(uid, period):
+    income, expense = await totals(uid, *period.window())
+    lines = [_('📅 План до конца месяца') if period.current else _('📅 Итоги месяца'), period.label, '',
              _('💰 Доходы: {amount}').format(amount=fmt(income)),
              _('💸 Расходы: {amount}').format(amount=fmt(expense))]
     rate = metrics.savings_rate(income, expense)
-    lines.append(_('🏦 Норма сбережений: {rate}%').format(rate=rate) if rate is not None
-                 else _('🏦 Норма сбережений: нет доходов'))
-    lines.append(_('📆 Средний расход в день: {amount}').format(amount=fmt(metrics.average_per_day(expense, elapsed))))
-
-    if current:
-        lines.append(_('🔮 Прогноз расходов на конец месяца: {amount}').format(
-            amount=fmt(metrics.forecast(expense, elapsed, total_days))))
-        days_left = total_days - now.day + 1
-        budget_left = await _overall_budget_left(user_id)
-        if budget_left is not None:
-            basis, available = _('по общему бюджету'), budget_left
+    if rate is not None:
+        lines.append(_('🏦 Норма сбережений: {rate}%').format(rate=rate))
+    lines.append(_('📆 Средний расход в день: {amount}').format(amount=fmt(metrics.average_per_day(expense, period.elapsed))))
+    if period.current:
+        left = period.days - period.elapsed + 1
+        budget = await _overall_budget_left(uid)
+        available = income - expense if budget is None else budget
+        lines += ['', _('До конца месяца, включая сегодня · {days} дн.').format(days=left),
+                  (_('Остаток бюджета · {amount}') if budget is not None else _('Доходы минус расходы · {amount}')).format(
+                      amount=fmt(available))]
+        if available > 0:
+            lines.append('<b>' + _('Ориентир в день · {amount}').format(
+                amount=fmt(metrics.daily_allowance(available, left))) + '</b>')
+        elif budget is not None:
+            lines.append(_('Общий бюджет исчерпан.'))
         else:
-            basis, available = _('из остатка доходов'), income - expense
-        allowance = metrics.daily_allowance(available, days_left)
-        if allowance > 0:
-            lines.append(_('✅ Можно тратить в день: {amount} ({basis})').format(amount=fmt(allowance), basis=basis))
-        else:
-            lines.append(_('⚠️ Тратить больше нечего ({basis})').format(basis=basis))
-
-    current_by_category = dict(await expenses_by_category(user_id, since, until))
-    previous_by_category = dict(await expenses_by_category(user_id, prev_since, prev_until))
-    comparison = metrics.compare(current_by_category, previous_by_category)
-    if comparison:
-        lines += ['', _('📊 Сравнение с {month}:').format(month=_month_label(prev_year, prev_month))]
-        for row in comparison:
-            change = _('новая') if row.change is None else f'{_signed(row.change)}%'
-            details = _('(было {previous}, {diff}, {change})').format(
-                previous=fmt(row.previous), diff=fmt(row.diff, signed=True), change=change)
-            lines.append(f'{escape(row.name.capitalize())}: <b>{fmt(row.current)}</b> {details}')
-        previous_total = sum(previous_by_category.values(), metrics.ZERO)
-        total_change = metrics.percent(expense - previous_total, previous_total)
-        lines.append(_('Итого: {current} (было {previous}, {change})').format(
-            current=fmt(expense), previous=fmt(previous_total),
-            change=_('новая') if total_change is None else f'{_signed(total_change)}%'))
-
-    top = metrics.shares(list(current_by_category.items()))
-    if top:
-        lines += ['', _('🏆 Топ категорий:')]
-        for number, (name, amount, share) in enumerate(top, start=1):
-            lines.append(f'{number}. {escape(name.capitalize())} — <b>{fmt(amount)}</b> ({share}%)')
-
-    largest = await largest_expenses(user_id, since, until)
-    if largest:
-        lines += ['', _('💥 Самые крупные траты:')]
-        for number, row in enumerate(largest, start=1):
-            what = escape(row.comment) if row.comment else escape(row.category.capitalize())
-            lines.append(f'{number}. {format_local(row.created_at, with_year=False)} {what} — <b>{fmt(row.quantity)}</b>')
-
-    if not income and not expense and not comparison:
-        lines += ['', _('Операций нет.')]
-
-    nav = [types.InlineKeyboardButton(text=f'◀️ {_month_label(prev_year, prev_month)}',
-                                      callback_data=f'a:m:{prev_year:04d}-{prev_month:02d}')]
-    if not current:
-        next_year, next_month = shift_month(year, month, 1)
-        nav.append(types.InlineKeyboardButton(text=f'{_month_label(next_year, next_month)} ▶️',
-                                              callback_data=f'a:m:{next_year:04d}-{next_month:02d}'))
-    markup = types.InlineKeyboardMarkup(inline_keyboard=[
-        nav,
-        [types.InlineKeyboardButton(text=_('📊 Динамика за 12 месяцев'), callback_data=f'a:dyn:{year:04d}-{month:02d}')],
-    ])
-    return '\n'.join(lines), markup
+            lines.append(_('По записям этого месяца свободного дохода нет.'))
+        if expense:
+            lines += ['', _('Прогноз при таком темпе · {amount}').format(
+                amount=fmt(metrics.forecast(expense, period.elapsed, period.days)))]
+        lines += ['', _('Расчёт по записям за месяц. Остаток карты смотрите в «Балансе».')]
+    else:
+        lines += ['', _('Итог за период · {amount}').format(amount=fmt(income - expense, signed=True))]
+    return screen(lines, [[button(_('📊 Сравнить'), f'compare:{period.key}:0')], pages.back(period)])
 
 
 @router.message(Command('stats'), StateFilter(None))
@@ -150,8 +142,38 @@ async def month_handler(callback_query: types.CallbackQuery):
         await callback_query.answer()
         return
     text, markup = await render(callback_query.from_user.id, *month)
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
+
+
+_DETAIL = re.compile(r'a:([a-z]+):([0-9]{4}-[0-9]{2}):([0-9]{1,6})(?::([1-9][0-9]{0,9}):([0-9]{1,6}))?')
+
+
+@router.callback_query(F.data.startswith('a:') & ~F.data.startswith('a:dyn:'))
+async def detail(callback: types.CallbackQuery):
+    match = _DETAIL.fullmatch(callback.data)
+    month = _parse_month(match[2]) if match else None
+    if not month or match[1] not in pages.SECTIONS:
+        await callback.answer()
+        return
+    view, page = match[1], int(match[3])
+    uid = callback.from_user.id
+    period = Period(*month, local_now())
+    if view in ('cats', 'sources'):
+        result = await pages.categories(uid, period, view, page)
+    elif view == 'compare':
+        result = await pages.comparison(uid, period, page)
+    elif view == 'plan':
+        result = await plan(uid, period)
+    else:
+        category_id, parent = int(match[4] or 0), int(match[5] or 0)
+        if category_id > 2147483647:
+            await callback.answer()
+            return
+        result = await pages.purchases(uid, period, view, page, category_id, parent)
+    text, markup = result
+    await edit_text(callback.message, text=text, reply_markup=markup)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith('a:dyn:'))
@@ -160,10 +182,14 @@ async def dynamics_handler(callback_query: types.CallbackQuery):
     if last is None:
         await callback_query.answer()
         return
+    await callback_query.answer()
     first = shift_month(*last, -(DYNAMICS_MONTHS - 1))
     since, _unused = month_range(*first)
-    _unused, until = month_range(*last)
+    _unused, until = Period(*last, local_now()).window()
     data = await monthly_totals(callback_query.from_user.id, since, until)
+    if not data:
+        await callback_query.message.answer(_('Операций нет.'))
+        return
     lang = i18n.current_locale if i18n.current_locale in INCOME else 'ru'
 
     directory = tempfile.mkdtemp(prefix='dynamics-')
@@ -171,7 +197,11 @@ async def dynamics_handler(callback_query: types.CallbackQuery):
     try:
         await asyncio.to_thread(draw_monthly, path, months_between(first, last), data, INCOME[lang], EXPENDITURE[lang])
         caption = _('📊 Доходы и расходы: {first} — {last}').format(first=_month_label(*first), last=_month_label(*last))
+        income = sum((r[0] for r in data.values()), metrics.ZERO)
+        expense = sum((r[1] for r in data.values()), metrics.ZERO)
+        caption = '\n'.join([caption, _('💰 Доходы: {amount}').format(amount=fmt(income)),
+                             _('💸 Расходы: {amount}').format(amount=fmt(expense)),
+                             _('Итог за период · {amount}').format(amount=fmt(income - expense, signed=True))])
         await callback_query.message.answer_photo(photo=FSInputFile(path), caption=caption)
     finally:
         shutil.rmtree(directory, ignore_errors=True)
-    await callback_query.answer()

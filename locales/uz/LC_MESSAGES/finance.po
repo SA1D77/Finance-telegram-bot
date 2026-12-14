@@ -888,3 +888,114 @@ msgstr "Hisob valyutasi amallar va rejalarga bog‘langan. Hisoblash uchun «Kur
 
 msgid "Похожий платёж в ту же минуту. Проверьте перед записью."
 msgstr "Shu daqiqada o‘xshash to‘lov bor. Saqlashdan oldin tekshiring."
+
+#, python-brace-format
+msgid "Больше всего · {name} · {amount} ({share})"
+msgstr "Eng katta xarajat · {name} · {amount} ({share})"
+
+#, python-brace-format
+msgid "Всего <b>{amount}</b> · операций {n}"
+msgstr "Jami <b>{amount}</b> · amallar soni {n}"
+
+#, python-brace-format
+msgid "До конца месяца, включая сегодня · {days} дн."
+msgstr "Bugun bilan birga oy oxirigacha · {days} kun"
+
+#, python-brace-format
+msgid "Доходы минус расходы · {amount}"
+msgstr "Daromad va xarajat farqi · {amount}"
+
+msgid "За прошлый период расходов в учёте нет."
+msgstr "Oldingi davr uchun xarajatlar qayd etilmagan."
+
+#, python-brace-format
+msgid "Изменение · {amount}"
+msgstr "O‘zgarish · {amount}"
+
+#, python-brace-format
+msgid "Итог за период · {amount}"
+msgstr "Davr natijasi · {amount}"
+
+msgid "Нажмите на категорию, чтобы увидеть операции."
+msgstr "Amallarni ko‘rish uchun toifani tanlang."
+
+msgid "Общий бюджет исчерпан."
+msgstr "Umumiy budjet tugadi."
+
+#, python-brace-format
+msgid "Ориентир в день · {amount}"
+msgstr "Kunlik mo‘ljal · {amount}"
+
+#, python-brace-format
+msgid "Остаток бюджета · {amount}"
+msgstr "Budjet qoldig‘i · {amount}"
+
+msgid "По записям этого месяца свободного дохода нет."
+msgstr "Bu oygi qaydlarga ko‘ra daromaddan mablag‘ qolmadi."
+
+#, python-brace-format
+msgid "Прогноз при таком темпе · {amount}"
+msgstr "Shu sur’atda oylik xarajatlar prognozi · {amount}"
+
+msgid "Расчёт по записям за месяц. Остаток карты смотрите в «Балансе»."
+msgstr "Hisob-kitob oylik qaydlar asosida. Kartadagi qoldiqni «Balans» bo‘limida ko‘ring."
+
+#, python-brace-format
+msgid "С начала месяца по {day}"
+msgstr "Oy boshidan {day} gacha"
+
+msgid "Сначала крупные"
+msgstr "Avval katta summalar"
+
+msgid "Сначала новые"
+msgstr "Avval yangilari"
+
+msgid "Текущий месяц"
+msgstr "Joriy oy"
+
+#, python-brace-format
+msgid "операций {n}"
+msgstr "amallar soni {n}"
+
+msgid "↓ По дате"
+msgstr "↓ Sana bo‘yicha"
+
+msgid "↓ По сумме"
+msgstr "↓ Summa bo‘yicha"
+
+msgid "↩️ К итогам месяца"
+msgstr "↩️ Oy yakuniga"
+
+msgid "💰 Источники дохода"
+msgstr "💰 Daromad manbalari"
+
+msgid "💰 Поступления"
+msgstr "💰 Tushumlar"
+
+msgid "💸 К расходам"
+msgstr "💸 Xarajatlarga"
+
+msgid "💸 Категории расходов"
+msgstr "💸 Xarajat toifalari"
+
+msgid "📅 Итоги месяца"
+msgstr "📅 Oy yakuni"
+
+msgid "📅 План до конца месяца"
+msgstr "📅 Oy oxirigacha reja"
+
+#, python-brace-format
+msgid "📊 Расходы за первые {days} дн."
+msgstr "📊 Dastlabki {days} kun xarajatlari"
+
+msgid "📊 Сравнить"
+msgstr "📊 Solishtirish"
+
+msgid "🔄 Обновить"
+msgstr "🔄 Yangilash"
+
+msgid "🧾 Операции"
+msgstr "🧾 Amallar"
+
+msgid "🧾 Расходы"
+msgstr "🧾 Xarajatlar"
