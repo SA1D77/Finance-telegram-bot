@@ -4,7 +4,7 @@ Kept apart from `accounting`: a source transaction is what the source reported, 
 what the user decided to record. `delivery` links the two.
 """
 from sqlalchemy import (
-    BigInteger, Boolean, Column, Date, ForeignKey, Integer, Numeric, String, Text, TIMESTAMP, UniqueConstraint
+    BigInteger, Boolean, Column, Date, ForeignKey, Index, Integer, Numeric, String, Text, TIMESTAMP, UniqueConstraint
 )
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -50,7 +50,8 @@ class SyncPeriod(Base):
 
 class SourceTransaction(Base):
     __tablename__ = 'source_transactions'
-    __table_args__ = (UniqueConstraint('user_id', 'source', 'dedup_key', name='uq_source_transactions_key'),)
+    __table_args__ = (UniqueConstraint('user_id', 'source', 'dedup_key', name='uq_source_transactions_key'),
+                      Index('ix_source_owner_time', 'user_id', 'source', 'occurred_at'))
 
     id = Column(Integer, primary_key=True)
     user_id = Column(BigInteger, ForeignKey(User.id), nullable=False, index=True)
@@ -103,6 +104,7 @@ class SyncState(Base):
     sync_requested = Column(Boolean, nullable=False, default=False)   # "sync now" pressed in the bot
     heartbeat_at = Column(TIMESTAMP, nullable=True)     # the userbot process is alive
     last_started_at = Column(TIMESTAMP, nullable=True)
+    loading_month = Column(Date, nullable=True)
     last_finished_at = Column(TIMESTAMP, nullable=True)
     last_ok_at = Column(TIMESTAMP, nullable=True)
     last_error = Column(String(255), nullable=True)
@@ -206,6 +208,7 @@ class BalanceInterval(Base):
     remaining = Column(SOURCE_MONEY, nullable=True)      # difference - explained
     status = Column(String(12), nullable=False, default='waiting')
     reason = Column(Text, nullable=True)                 # why uncertain / a note on how it fits
+    payment_digest = Column(String(64), nullable=True)
     computed_at = Column(TIMESTAMP, nullable=True)
     unresolved = Column(Boolean, nullable=False, default=False)     # "Не помню": kept open, not asked again
     snoozed_until = Column(TIMESTAMP, nullable=True)     # "Проверить позже"

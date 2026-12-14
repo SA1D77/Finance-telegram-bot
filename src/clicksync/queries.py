@@ -4,6 +4,7 @@ Every query is scoped to the user. Delivery is one transaction with a determinis
 retry after any failure either does nothing or completes; it can never create a second operation.
 """
 import uuid
+from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional, Sequence
@@ -12,10 +13,12 @@ from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 
-from accounting.models import Accounting, OperationType
+from accounting.matching import card_suffix, lock_owner, merchant_key, payment_filter, same_amount
+from accounting.models import Accounting, Categories, OperationType
 from middleware import service
 from timeutils import utc_now
 from user.models import User
+from config import BASE_CURRENCY
 from .core import IngestPlan, ParsedTx, PeriodReport, StoredTx, fingerprint
 from .engine import Finding
 from .models import (BalanceExplanation, Discrepancy, ExplanationMatch, SourceTransaction, SourceTransactionAudit,
@@ -93,14 +96,18 @@ async def heartbeat(user_id: int) -> None:
 
 
 async def mark_started(user_id: int) -> None:
-    await _set_state(user_id, sync_requested=False, last_started_at=utc_now())
+    await _set_state(user_id, sync_requested=False, last_started_at=utc_now(), loading_month=None)
+
+
+async def mark_month(user_id: int, month: date) -> None:
+    await _set_state(user_id, loading_month=month)
 
 
 async def mark_finished(user_id: int, error: Optional[str], partial: bool = False) -> None:
     """ok: everything read. partial: the run went through, what was read is stored, but some periods failed or
     are incomplete (retried soon, `last_ok_at` unchanged). failed: the run stopped."""
     now = utc_now()
-    values: Dict[str, Any] = {'last_finished_at': now, 'last_error': error[:255] if error else None,
+    values: Dict[str, Any] = {'last_finished_at': now, 'loading_month': None, 'last_error': error[:255] if error else None,
                               'last_result': 'ok' if not error else ('partial' if partial else 'failed')}
     if not error:
         values['last_ok_at'] = now
@@ -254,25 +261,50 @@ class _NotClaimed(Exception):
 
 async def deliver(user_id: int, transaction_id: int, category_id: int, quantity: Decimal, operation_type: OperationType,
                   comment: Optional[str], created_at: datetime, original_amount: Optional[Decimal] = None,
-                  original_currency: Optional[str] = None, rate: Optional[Decimal] = None) -> str:
+                  original_currency: Optional[str] = None, rate: Optional[Decimal] = None, *,
+                  separate: Optional[str] = None) -> str:
     """Creates the accounting operation and marks the transaction delivered, atomically.
 
     'ok': recorded. 'stale': the transaction is no longer waiting (already handled). 'conflict': an operation
     with this transaction's id already exists although the transaction says it was not delivered; nothing
     is written; the caller links the existing operation instead of writing it again.
+    'duplicate:<token>' requests a decision on a receipt found after the last sync.
     """
     operation_id = delivery_id(user_id, transaction_id)
     try:
         async with _session() as session, session.begin():
-            # Locked first: a second click waits here and then sees the transaction already delivered.
-            waiting = (await session.execute(
-                select(SourceTransaction.id).where(SourceTransaction.id == transaction_id, _pending(user_id))
-                .with_for_update())).scalar()
-            if waiting is None:
+            owner = await lock_owner(session, user_id)
+            if not owner:
                 raise _NotClaimed()
+            waiting = (await session.execute(
+                select(SourceTransaction).where(SourceTransaction.id == transaction_id, _pending(user_id))
+                .with_for_update())).scalar()
+            kind = 'income' if operation_type == OperationType.income else 'expense'
+            category = (await session.execute(select(Categories).where(
+                Categories.id == category_id, Categories.user_id == user_id, Categories.is_active.is_(True)))).scalar()
+            if (waiting is None or _operation_type(waiting.direction) != operation_type or
+                    category is None or category.kind not in (None, kind) or
+                    waiting.amount != (original_amount or quantity) or
+                    (original_currency and original_currency != waiting.currency)):
+                raise _NotClaimed()
+            base = owner.currency or BASE_CURRENCY or waiting.currency
+            if waiting.currency and waiting.currency != base and not (original_currency and original_amount and rate):
+                raise _NotClaimed()
+            # A forwarded receipt may have been committed while the owner was looking at the menu.
+            matches = payment_filter(user_id, waiting.amount, created_at, waiting.description,
+                                     operation_type=operation_type, card=waiting.account, currency=waiting.currency, base=base)
+            candidates = (await session.scalars(select(Accounting.id).where(
+                matches, _unlinked(user_id), Accounting.id != operation_id).order_by(Accounting.id).with_for_update())).all()
+            if candidates:
+                token = fingerprint(transaction_id, category_id, _tx_key(waiting), waiting.updated_at, candidates)[:16]
+                if separate != token:
+                    return f'duplicate:{token}'
+            elif separate is not None:
+                return 'stale'
             await session.execute(insert(Accounting).values(
                 id=operation_id, user_id=user_id, quantity=quantity, category_id=category_id,
                 operation_type=operation_type, comment=comment, created_at=created_at,
+                card_last4=card_suffix(waiting.account),
                 original_amount=original_amount, original_currency=original_currency, rate=rate))
             await session.execute(
                 update(SourceTransaction).where(SourceTransaction.id == transaction_id)
@@ -297,28 +329,47 @@ def _unlinked(user_id: int):
     return and_(Accounting.user_id == user_id, Accounting.id.notin_(taken), Accounting.id.notin_(explained))
 
 
-def _same_amount(amount: Decimal, currency: Optional[str], user_currency: Optional[str]):
-    """The operation holds this source amount: directly, or as the original amount of a converted one."""
-    converted = and_(Accounting.original_amount == amount, Accounting.original_currency == currency)
-    if currency and user_currency and currency != user_currency:
-        return converted
-    return or_(and_(Accounting.quantity == amount, Accounting.original_amount.is_(None)), converted)
+def _operation_type(direction):
+    return {'in': OperationType.income, 'out': OperationType.expenditure}.get(direction)
+
+
+async def _link(user_id, transaction_id, operation_id, reason, *, relink=False, expected=None, base=None) -> bool:
+    async with _session() as session, session.begin():
+        owner = await lock_owner(session, user_id)
+        if not owner:
+            return False
+        conditions = [SourceTransaction.id == transaction_id, SourceTransaction.user_id == user_id,
+                      SourceTransaction.source == SOURCE, SourceTransaction.missing_at.is_(None)]
+        if relink:
+            conditions += [SourceTransaction.delivery.in_(('delivered', 'linked')), SourceTransaction.accounting_id.is_(None)]
+        else:
+            conditions.append(_pending(user_id))
+        tx = (await session.execute(select(SourceTransaction).where(*conditions).with_for_update())).scalar()
+        if tx is None:
+            return False
+        if expected is not None and _tx_key(tx) != expected[0]:
+            return False
+        op = (await session.execute(select(Accounting).where(
+            Accounting.id == operation_id, _unlinked(user_id),
+            same_amount(tx.amount, tx.currency, owner.currency or base or BASE_CURRENCY)).with_for_update())).scalar()
+        if op is None or (_operation_type(tx.direction) and op.operation_type != _operation_type(tx.direction)):
+            return False
+        card = card_suffix(tx.account)
+        if op.card_last4 and card and op.card_last4 != card:
+            return False
+        if expected is not None and (tx.ambiguous or tx.status != 'completed' or
+                                     _op_key(op, base) != expected[1] or not _operation_type(tx.direction)):
+            return False
+        await session.execute(_audit(tx.id, 'delivery', tx.delivery, 'linked', reason))
+        tx.delivery, tx.accounting_id, tx.updated_at = 'linked', operation_id, utc_now()
+        if tx.direction == 'unknown':  # manual selection shows the sign on the button
+            tx.direction = 'in' if op.operation_type == OperationType.income else 'out'
+            await session.execute(_audit(tx.id, 'direction', 'unknown', tx.direction, 'user_linked'))
+    return True
 
 
 async def link(user_id: int, transaction_id: int, operation_id: uuid.UUID, reason: str = 'user_linked') -> bool:
-    """Ties a waiting transaction to an existing operation of the same user that is not linked yet."""
-    async with _session() as session, session.begin():
-        free = (await session.execute(select(Accounting.id).where(Accounting.id == operation_id, _unlinked(user_id)))).scalar()
-        if free is None:
-            return False
-        claimed = (await session.execute(
-            update(SourceTransaction).where(SourceTransaction.id == transaction_id, _pending(user_id))
-            .values(delivery='linked', accounting_id=operation_id, updated_at=utc_now())
-            .returning(SourceTransaction.id))).scalar()
-        if claimed is None:
-            return False
-        await session.execute(_audit(transaction_id, 'delivery', 'new', 'linked', reason))
-    return True
+    return await _link(user_id, transaction_id, operation_id, reason)
 
 
 async def ignore(user_id: int, transaction_id: int, own_transfer: bool = False) -> bool:
@@ -370,9 +421,13 @@ async def requeue(user_id: int, transaction_id: int) -> bool:
 
 
 async def candidates(user_id: int, amount: Decimal, currency: Optional[str], user_currency: Optional[str],
-                     around: Optional[datetime], days: int = 3, limit: int = 5) -> List[Accounting]:
+                     around: Optional[datetime], days: int = 3, limit: int = 5, direction=None, card=None) -> List[Accounting]:
     """Unlinked operations with the same amount near that time (UTC), closest first."""
-    conditions = [_unlinked(user_id), _same_amount(amount, currency, user_currency)]
+    conditions = [_unlinked(user_id), same_amount(amount, currency, user_currency)]
+    if _operation_type(direction):
+        conditions.append(Accounting.operation_type == _operation_type(direction))
+    if card_suffix(card):
+        conditions.append(or_(Accounting.card_last4.is_(None), Accounting.card_last4 == card_suffix(card)))
     statement = select(Accounting).where(*conditions)
     if around is not None:
         statement = statement.where(Accounting.created_at.between(around - timedelta(days=days), around + timedelta(days=days)))
@@ -382,27 +437,42 @@ async def candidates(user_id: int, amount: Decimal, currency: Optional[str], use
     return list(await service._execute_select_command(statement.limit(limit)))
 
 
-async def auto_link_exact(user_id: int, user_currency: Optional[str], to_utc) -> int:
-    """Links waiting transactions to operations already recorded from the same payment.
+def _tx_key(tx):
+    return (tx.occurred_at, tx.amount, tx.currency, tx.direction, merchant_key(tx.description), tx.account)
 
-    Exact match only: same amount, same minute and the merchant as the comment, which is how forwarded bank
-    messages are saved. Each operation is used once, so two equal payments need two operations.
-    """
-    statement = select(SourceTransaction).where(_pending(user_id), SourceTransaction.occurred_at.isnot(None),
-                                                SourceTransaction.description.isnot(None))
+
+def _op_key(op, base):
+    return (op.created_at.replace(second=0, microsecond=0), op.original_amount or op.quantity,
+            op.original_currency or base, op.operation_type, merchant_key(op.comment))
+
+
+async def auto_link_exact(user_id: int, user_currency: Optional[str], to_utc) -> int:
+    """Require a one-to-one signed match in both directions. Read operations once for the whole window."""
+    statement = select(SourceTransaction).where(
+        _pending(user_id), SourceTransaction.occurred_at.isnot(None), SourceTransaction.description.isnot(None),
+        SourceTransaction.direction.in_(('in', 'out')), SourceTransaction.status == 'completed')
+    payments = await service._execute_select_command(statement)
+    if not payments:
+        return 0
+    starts = {tx.id: to_utc(tx.occurred_at.replace(second=0, microsecond=0)) for tx in payments}
+    rows = await service._execute_select_command(select(Accounting).where(
+        _unlinked(user_id), Accounting.created_at >= min(starts.values()),
+        Accounting.created_at < max(starts.values()) + timedelta(minutes=1)))
+    indexed = defaultdict(list)
+    for op in rows:
+        indexed[_op_key(op, user_currency)].append(op)
+    pairs = []
+    uses = Counter()
+    for tx in payments:
+        key = (starts[tx.id], tx.amount, tx.currency or user_currency, _operation_type(tx.direction), merchant_key(tx.description))
+        suffix = card_suffix(tx.account)
+        possible = [op for op in indexed[key] if not suffix or not op.card_last4 or op.card_last4 == suffix]
+        uses.update(o.id for o in possible)
+        if len(possible) == 1 and not tx.ambiguous and key[-1]:
+            pairs.append((tx, possible[0], key))
     linked = 0
-    for tx in await service._execute_select_command(statement):
-        # The file prints seconds, a forwarded message only minutes: compare by the minute.
-        created_at = to_utc(tx.occurred_at.replace(second=0, microsecond=0))
-        conditions = [_unlinked(user_id), _same_amount(tx.amount, tx.currency, user_currency),
-                      Accounting.created_at >= created_at, Accounting.created_at < created_at + timedelta(minutes=1),
-                      Accounting.comment == tx.description]
-        if tx.direction in ('in', 'out'):   # unknown: the recorded operation's own type is taken as it is
-            conditions.append(Accounting.operation_type == (OperationType.income if tx.direction == 'in'
-                                                            else OperationType.expenditure))
-        match = select(Accounting.id).where(*conditions).order_by(Accounting.created_at).limit(1)
-        operation_id = await service._execute_scalar(match)
-        if operation_id is not None and await link(user_id, tx.id, operation_id, reason='auto_link_exact'):
+    for tx, op, key in pairs:
+        if uses[op.id] == 1 and await _link(user_id, tx.id, op.id, 'auto_link_exact', expected=(_tx_key(tx), key), base=user_currency):
             linked += 1
     return linked
 
@@ -465,6 +535,10 @@ async def check_ledger(user_id: int, user_currency: Optional[str]) -> int:
         select(SourceTransaction, Accounting).join(Accounting, Accounting.id == SourceTransaction.accounting_id)
         .where(recorded, SourceTransaction.id.notin_(matched)))
     for tx, operation in rows:
+        if _operation_type(tx.direction) and _operation_type(tx.direction) != operation.operation_type:
+            findings.append(Finding(kind='direction_differs', transaction_id=tx.id, account=tx.account, currency=tx.currency,
+                                    fingerprint=fingerprint('sign', tx.id, tx.direction, operation.id, operation.operation_type),
+                                    details='Поступление связано с расходом или наоборот. Проверьте направление в /history.'))
         same_currency = not (tx.currency and user_currency and tx.currency != user_currency)
         held = operation.original_amount if operation.original_amount is not None else (operation.quantity if same_currency else None)
         if held is not None and held != tx.amount:
@@ -527,17 +601,4 @@ async def close_discrepancy(user_id: int, discrepancy_id: int, status: str, reso
 
 async def relink_recorded(user_id: int, transaction_id: int, operation_id: uuid.UUID) -> bool:
     """For a recorded transaction whose operation is gone: point it at another existing, unlinked operation."""
-    async with _session() as session, session.begin():
-        free = (await session.execute(select(Accounting.id).where(Accounting.id == operation_id, _unlinked(user_id)))).scalar()
-        if free is None:
-            return False
-        claimed = (await session.execute(
-            update(SourceTransaction)
-            .where(SourceTransaction.id == transaction_id, SourceTransaction.user_id == user_id,
-                   SourceTransaction.accounting_id.is_(None))
-            .values(delivery='linked', accounting_id=operation_id, updated_at=utc_now())
-            .returning(SourceTransaction.id))).scalar()
-        if claimed is None:
-            return False
-        await session.execute(_audit(transaction_id, 'delivery', None, 'linked', 'user_linked'))
-    return True
+    return await _link(user_id, transaction_id, operation_id, 'user_linked', relink=True)

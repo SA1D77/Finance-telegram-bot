@@ -97,7 +97,8 @@ def previous_month(month: Tuple[int, int]) -> Tuple[int, int]:
 class ClickAdapter:
     def __init__(self, port: Port, profile: Profile, download_dir: Optional[Path] = None, step_delay: float = 2.0,
                  reply_timeout: float = 25.0, file_timeout: float = 600.0,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 on_month: Optional[Callable[[date], Awaitable[None]]] = None) -> None:
         self.port = port
         self.profile = profile
         self.download_dir = download_dir
@@ -105,6 +106,7 @@ class ClickAdapter:
         self.reply_timeout = reply_timeout
         self.file_timeout = file_timeout
         self.sleep = sleep
+        self.on_month = on_month
         self.view: Optional[BotMessage] = None
         self.month: Optional[Tuple[int, int]] = None
         self.directions: Dict[tuple, Set[str]] = {}
@@ -274,6 +276,8 @@ class ClickAdapter:
             return None     # Click keeps no older months
         await self._press(months, label)
         first_day = date(month[0], month[1], 1)
+        if self.on_month:
+            await self.on_month(first_day)
 
         def is_the_file(m: BotMessage) -> bool:
             return m.id > months.id and m.has_file and (parse_period(m.text) or (None,))[0] == first_day

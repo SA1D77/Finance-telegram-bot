@@ -4,7 +4,7 @@ from typing import Any, Dict, Optional
 from aiogram import F, Router, types
 
 import money
-from i18n import i18n
+from i18n import _, i18n
 from middleware.accounting import seed_default_categories
 from middleware.user import _language_locale, get_settings, set_currency
 from telegram import buttons
@@ -35,7 +35,7 @@ def currency_markup(lang: Optional[str], prefix: str = 'onb:cur:') -> types.Inli
 
 
 def currency_prompt(lang: Optional[str]) -> str:
-    return i18n.gettext('💱 Выберите основную валюту. Её можно поменять в настройках.', locale=lang)
+    return i18n.gettext('💱 Выберите валюту учёта. Изменить её можно до первой записи или финансового плана.', locale=lang)
 
 
 @router.callback_query(F.data.startswith('onb:lang:'))
@@ -56,7 +56,10 @@ async def currency_chosen(callback_query: types.CallbackQuery):
         await callback_query.answer()
         return
     user_id = callback_query.from_user.id
-    await set_currency(user_id, code)
+    if await set_currency(user_id, code) is False:
+        await callback_query.answer(_('Валюта учёта закреплена за вашими операциями и планами. Для пересчёта откройте «Курсы».'),
+                                    show_alert=True)
+        return
     money.set_currency(code)
     lang, _currency = await get_settings(user_id)
     lang = lang or callback_query.from_user.language_code

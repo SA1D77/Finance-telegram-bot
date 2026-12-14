@@ -65,6 +65,8 @@ def create_dispatcher(storage: BaseStorage, owner_id: int, public: bool = ACCESS
     if export:
         from export.handlers import router as export_router
         dp.include_router(export_router)
+    from payday.handlers import router as payday_router
+    dp.include_router(payday_router)
     if FEATURE_CLICK_SYNC:
         # Owner only: controls of the @clickuz import and the queue of imported payments.
         from clicksync.handlers import router as clicksync_router

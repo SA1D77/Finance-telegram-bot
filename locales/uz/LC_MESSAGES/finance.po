@@ -876,3 +876,15 @@ msgstr "Kursni olib bo'lmadi: {count}."
 #: src/statements
 msgid "Нашёл платежей: {count}. Выберите категорию для каждого."
 msgstr "To'lovlar topildi: {count}. Har biri uchun kategoriyani tanlang."
+
+msgid "💱 Выберите валюту учёта. Изменить её можно до первой записи или финансового плана."
+msgstr "💱 Hisob valyutasini tanlang. Uni birinchi yozuv yoki moliyaviy reja kiritilguncha o‘zgartirish mumkin."
+
+msgid "После первой записи, бюджета, цели или регулярного платежа валюта учёта фиксируется."
+msgstr "Birinchi yozuv, budjet, maqsad yoki muntazam to‘lov kiritilgach hisob valyutasini o‘zgartirib bo‘lmaydi."
+
+msgid "Валюта учёта закреплена за вашими операциями и планами. Для пересчёта откройте «Курсы»."
+msgstr "Hisob valyutasi amallar va rejalarga bog‘langan. Hisoblash uchun «Kurslar»ni oching."
+
+msgid "Похожий платёж в ту же минуту. Проверьте перед записью."
+msgstr "Shu daqiqada o‘xshash to‘lov bor. Saqlashdan oldin tekshiring."

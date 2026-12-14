@@ -9,7 +9,7 @@ from aiogram.types import BotCommand, BotCommandScopeChat
 from aiogram.fsm.storage.redis import RedisStorage
 from redis.asyncio import Redis
 
-from config import TELEGRAM, DEBUG, OWNER_ID, REDIS_HOST, REDIS_PORT, REDIS_PASSWORD
+from config import TELEGRAM, DEBUG, FEATURE_CLICK_SYNC, OWNER_ID, REDIS_HOST, REDIS_PORT, REDIS_PASSWORD
 from dispatcher import create_dispatcher
 
 # Redis db for FSM states, separate from the cache (db 3) and Celery (db 0).
@@ -34,13 +34,16 @@ COMMAND_NAMES = ['history', 'undo', 'budget', 'stats', 'recurring', 'goals', 're
 
 
 async def set_commands(bot: Bot) -> None:
-    """The / menu in each language; the owner also sees /backup."""
+    """The / menu in each language; the owner also sees the personal commands."""
     for lang, descriptions in COMMANDS.items():
         commands = [BotCommand(command=name, description=text) for name, text in zip(COMMAND_NAMES, descriptions)]
         await bot.set_my_commands(commands, language_code=lang)
         if lang == 'ru':
             await bot.set_my_commands(commands)  # default for every other language
     owner_commands = [BotCommand(command=name, description=text) for name, text in zip(COMMAND_NAMES, COMMANDS['ru'])]
+    owner_commands.append(BotCommand(command='payday', description='До зарплаты и лимит на день'))
+    if FEATURE_CLICK_SYNC:
+        owner_commands.append(BotCommand(command='click', description='Платежи и баланс Click'))
     owner_commands.append(BotCommand(command='backup', description='Резервная копия сейчас'))
     await bot.set_my_commands(owner_commands, scope=BotCommandScopeChat(chat_id=OWNER_ID))
 

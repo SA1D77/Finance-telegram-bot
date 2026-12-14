@@ -1298,3 +1298,15 @@ msgstr "No exchange rate for: {count}."
 #: src/statements
 msgid "Нашёл платежей: {count}. Выберите категорию для каждого."
 msgstr "Found {count} payment(s). Choose a category for each."
+
+msgid "💱 Выберите валюту учёта. Изменить её можно до первой записи или финансового плана."
+msgstr "💱 Choose your base currency. You can change it before adding your first entry or financial plan."
+
+msgid "После первой записи, бюджета, цели или регулярного платежа валюта учёта фиксируется."
+msgstr "The base currency is locked after the first entry, budget, goal or recurring payment."
+
+msgid "Валюта учёта закреплена за вашими операциями и планами. Для пересчёта откройте «Курсы»."
+msgstr "Your existing entries and plans use this currency. See Rates for exchange rates."
+
+msgid "Похожий платёж в ту же минуту. Проверьте перед записью."
+msgstr "Similar payment in the same minute. Check before saving."

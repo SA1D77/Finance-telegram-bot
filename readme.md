@@ -1,8 +1,9 @@
 # 📊 Finance Control Telegram Bot
 
-[![Tests](https://github.com/KonstantinS343/Finance-telegram-bot/actions/workflows/ci.yaml/badge.svg)](https://github.com/KonstantinS343/Finance-telegram-bot/actions/workflows/ci.yaml)
-[![Security](https://github.com/KonstantinS343/Notes/actions/workflows/github-code-scanning/codeql/badge.svg)](https://github.com/KonstantinS343/Notes/actions/workflows/github-code-scanning/codeql)
-[![GitHub license](https://img.shields.io/github/license/range-of-motion/budget.svg)](https://github.com/KonstantinS343/Finance-telegram-bot/blob/main/LICENSE)
+[![Tests](https://github.com/SA1D77/Finance-telegram-bot/actions/workflows/ci.yaml/badge.svg)](https://github.com/SA1D77/Finance-telegram-bot/actions/workflows/ci.yaml)
+[![GitHub license](https://img.shields.io/github/license/SA1D77/Finance-telegram-bot.svg)](LICENSE)
+
+**[Личный учёт и план до зарплаты](PERSONAL_RU.md)** · `/payday` рассчитывает лимит на день по учёту или одной карте. В `/click` можно проверять покупки по продавцам и отменять запись группы.
 
 Manage your finances with ease with the help of the telegram bot **Finance Control**! This bot provides you with convenient tools for creating personalized categories, adding income 💰 and expenses 💸, as well as viewing reports in the form of tables 📊 and pie charts 📈.
 
@@ -40,7 +41,7 @@ Manage your finances with ease with the help of the telegram bot **Finance Contr
 | Cloud speech (OpenAI Whisper API, Google, Yandex SpeechKit) | ~$0.006/min and up | audio sent to the provider | better on noise and accents |
 | Cloud vision / LLM for receipts | ~$0.002–0.01 per photo | receipt image sent to the provider | best at reading crumpled receipts and line items |
 
-🌍 **Public bot, languages and currencies:** with `ACCESS_MODE=public` anyone can use the bot; every query is scoped to the user, so people never see each other's data, and a flood guard drops spam. On the first start a person picks a language (Русский, O'zbekcha, English, Беларуская) and a main currency (so'm, rubles, Belarusian rubles, tenge, dollars, euros; the language's currency is offered first), and gets a ready set of income and expense categories in that language. Amounts read as `1 500 000 сум` / `$1 250.50`, can be typed as `500к`, `200 тыс`, `1.5 млн`, `300 ming`; the balance also shows ≈ $ and €, Settings shows today's rates and changes the currency. Income offers only income categories, expenses only expense ones, with "➕ New category" right in the picker. `/backup` and e-mail reports stay owner-only.
+🌍 **Public bot, languages and currencies:** with `ACCESS_MODE=public` anyone can use the bot; every query is scoped to the user, so people never see each other's data, and a flood guard drops spam. On the first start a person picks a language (Русский, O'zbekcha, English, Беларуская) and a main currency (so'm, rubles, Belarusian rubles, tenge, dollars, euros; the language's currency is offered first), and gets a ready set of income and expense categories in that language. Amounts read as `1 500 000 сум` / `$1 250.50`, can be typed as `500к`, `200 тыс`, `1.5 млн`, `300 ming`; the balance also shows ≈ $ and €, Settings shows today's rates. The base currency can be changed while there are no transactions, budgets, goals or recurring templates. New installations default to owner access. Both modes accept private chats only. Income offers only income categories, expenses only expense ones, with "➕ New category" right in the picker. `/backup` and e-mail reports stay owner-only.
 
 ✉️ **Feedback and error reports:** `/feedback` (or Settings → «✉️ Написать разработчику») sends text or a screenshot to the owner with a «↩️ Ответить» button; the owner's answer is delivered back. Unhandled errors give the user a short apology and the owner a notice with the error type and code location only (no message text or amounts), at most once per 10 minutes per error.
 

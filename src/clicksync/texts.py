@@ -11,6 +11,7 @@ DIRECTION = {'in': '➕ поступление', 'out': '➖ списание', 
 STATUS = {'completed': 'успешно', 'pending': 'в обработке', 'failed': 'неуспешно', 'reversed': 'возврат / отмена',
           'unknown': 'статус не указан'}
 KIND = {
+    'direction_differs': 'В учёте и Click разные направления платежа',
     'balance_mismatch': 'Баланс не сходится',
     'changed_after_delivery': 'Записанная операция изменилась в отчёте',
     'accounting_missing': 'Записанная операция пропала из учёта',

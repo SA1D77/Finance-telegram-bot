@@ -240,6 +240,16 @@ async def _user_currency(user_id: int) -> Optional[str]:
     return currency or BASE_CURRENCY or None
 
 
+async def _heartbeat(user_id: int) -> None:
+    """Keep reporting liveness while Click takes several minutes to prepare an export."""
+    while True:
+        try:
+            await queries.heartbeat(user_id)
+        except Exception as error:
+            logger.warning('Heartbeat failed: %s', type(error).__name__)
+        await asyncio.sleep(TICK)
+
+
 async def main() -> int:
     logging.basicConfig(level=logging.INFO)
     if OWNER_ID is None:
@@ -271,13 +281,18 @@ async def main() -> int:
             await port.start()
         return ClickAdapter(port, settings.profile(), download_dir=settings.DATA_DIR / 'reports',
                             step_delay=settings.STEP_DELAY, reply_timeout=settings.REPLY_TIMEOUT,
-                            file_timeout=settings.FILE_TIMEOUT)
+                            file_timeout=settings.FILE_TIMEOUT, on_month=lambda day: queries.mark_month(OWNER_ID, day))
 
     logger.info('Click sync worker started')
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_heartbeat(OWNER_ID))
+        await _poll(client, adapter_factory, notify, review_at)
+
+
+async def _poll(client, adapter_factory, notify, review_at):
     while True:
         try:
             await queries.ensure_state(OWNER_ID)
-            await queries.heartbeat(OWNER_ID)
             state = await queries.get_state(OWNER_ID)
             if is_due(state, utc_now(), settings.INTERVAL_MINUTES):
                 today = datetime.now(settings.zone()).date()

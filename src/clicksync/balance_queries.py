@@ -3,6 +3,8 @@ explanations and their matching to source payments. Every query is scoped to the
 to stay consistent is one transaction, and the idempotent ones are protected by unique constraints.
 """
 import json
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 import uuid
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -19,6 +21,7 @@ from .balance_recon import (ZERO, IntervalFacts, Movement, Snap, card_problem, e
                             pair_snapshots, reconcile)
 from .models import (BalanceExplanation, BalanceInterval, BalanceIntervalAudit, BalanceObservation, BalanceSnapshot,
                      ExplanationMatch, SourceTransaction, SyncPeriod, SyncState)
+from .core import fingerprint
 from .queries import SOURCE, _audit, _session, _set_state
 
 _EXPLANATION_NAMESPACE = uuid.UUID('2b7d4e9a-61c3-4f85-9e0a-7c3d5b1f8e24')
@@ -128,8 +131,13 @@ async def build_intervals(user_id: int) -> int:
     by_id = {row.id: row for row in rows}
     pairs = pair_snapshots([Snap(id=r.id, observation_id=r.observation_id, card=r.card, last4=r.last4,
                                  currency=r.currency, observed_at=r.observed_at) for r in rows])
+    existing = set(await service._execute_select_rows(
+        select(BalanceInterval.start_snapshot_id, BalanceInterval.end_snapshot_id).where(
+            BalanceInterval.user_id == user_id, BalanceInterval.source == SOURCE)))
     created = 0
     for previous, current in pairs:
+        if (previous, current) in existing:
+            continue
         start, end = by_id[previous], by_id[current]
         result = await service._execute_insert_update_delete_command(
             insert(BalanceInterval).values(
@@ -141,12 +149,15 @@ async def build_intervals(user_id: int) -> int:
     return created
 
 
-async def _matched_sums(explanation_ids: List[int]) -> Dict[int, Decimal]:
+async def _matched_sums(explanation_ids: List[int], *, active_only=False) -> Dict[int, Decimal]:
     if not explanation_ids:
         return {}
-    rows = await service._execute_select_rows(
-        select(ExplanationMatch.explanation_id, func.sum(ExplanationMatch.amount))
-        .where(ExplanationMatch.explanation_id.in_(explanation_ids)).group_by(ExplanationMatch.explanation_id))
+    statement = (select(ExplanationMatch.explanation_id, func.sum(ExplanationMatch.amount))
+                 .where(ExplanationMatch.explanation_id.in_(explanation_ids)).group_by(ExplanationMatch.explanation_id))
+    if active_only:
+        statement = (statement.join(SourceTransaction, SourceTransaction.id == ExplanationMatch.transaction_id)
+                     .where(SourceTransaction.missing_at.is_(None), SourceTransaction.status.in_(('completed', 'pending'))))
+    rows = await service._execute_select_rows(statement)
     return {explanation_id: total for explanation_id, total in rows}
 
 
@@ -195,20 +206,28 @@ async def recompute(user_id: int, now: datetime, grace: timedelta, boundary: tim
     explanations = list(await service._execute_select_command(
         select(BalanceExplanation).where(BalanceExplanation.user_id == user_id,
                                          BalanceExplanation.interval_id.in_([i.id for i in intervals]))))
-    matched = await _matched_sums([e.id for e in explanations])
+    matched = await _matched_sums([e.id for e in explanations], active_only=True)
+    # Fetch one bounded window, not one round trip per card per snapshot.
+    rows = await service._execute_select_command(
+        select(SourceTransaction).where(
+            SourceTransaction.user_id == user_id, SourceTransaction.source == SOURCE,
+            SourceTransaction.missing_at.is_(None),
+            SourceTransaction.occurred_at >= from_utc(min(i.start_at for i in intervals) - boundary),
+            SourceTransaction.occurred_at <= from_utc(max(i.end_at for i in intervals) + boundary))
+        .order_by(SourceTransaction.occurred_at, SourceTransaction.id))
+    times = [p.occurred_at for p in rows]
+    by_interval = defaultdict(list)
+    for e in explanations:
+        by_interval[e.interval_id].append(e)
     counts: Dict[str, int] = {}
     for interval in intervals:
         local_from, local_to = from_utc(interval.start_at - boundary), from_utc(interval.end_at + boundary)
-        payments = list(await service._execute_select_command(
-            select(SourceTransaction).where(
-                SourceTransaction.user_id == user_id, SourceTransaction.source == SOURCE,
-                SourceTransaction.currency == interval.currency, SourceTransaction.missing_at.is_(None),
-                SourceTransaction.occurred_at >= local_from, SourceTransaction.occurred_at <= local_to)))
-        relevant = [p for p in payments if not p.account or p.account[-4:] == interval.last4]
+        payments = rows[bisect_left(times, local_from):bisect_right(times, local_to)]
+        relevant = [p for p in payments if p.currency == interval.currency and (not p.account or p.account[-4:] == interval.last4)]
         reply_ambiguous = any(ambiguous.get(i, False) for i in (interval.start_snapshot_id, interval.end_snapshot_id))
         problem = card_problem(interval.last4, reply_ambiguous, [p.account for p in relevant])
         mine = [p for p in relevant if p.account]
-        own = [e for e in explanations if e.interval_id == interval.id]
+        own = by_interval[interval.id]
         explained = sum((explanation_effect(e.direction, e.amount, matched.get(e.id, ZERO)) for e in own), ZERO)
         read_at, report_problem = _coverage(periods, start_date, from_utc(interval.start_at).date(),
                                             from_utc(interval.end_at).date())
@@ -219,17 +238,23 @@ async def recompute(user_id: int, now: datetime, grace: timedelta, boundary: tim
             explained=explained, report_read_at=read_at, report_problem=report_problem, card_problem=problem)
         result = reconcile(facts, now, grace, boundary)
         counts[result.status] = counts.get(result.status, 0) + 1
-        before = (interval.status, interval.remaining, interval.expected, interval.reason or None, interval.explained)
-        if before == (result.status, result.remaining, result.expected, result.reason or None, explained):
+        digest = fingerprint(sorted(result.used))
+        values = dict(incoming=result.incoming, outgoing=result.outgoing, fees=result.fees, expected=result.expected,
+                      difference=result.difference, explained=explained, remaining=result.remaining, status=result.status,
+                      reason=result.reason, payment_digest=digest)
+        if all(getattr(interval, key) == value for key, value in values.items()):
             continue
         event = ('auto_explained' if interval.status in ('unexplained', 'uncertain') and result.status in ('ok', 'explained')
                  else 'computed')
         async with _session() as session, session.begin():
-            await session.execute(update(BalanceInterval).where(BalanceInterval.id == interval.id,
-                                                                BalanceInterval.user_id == user_id).values(
-                incoming=result.incoming, outgoing=result.outgoing, fees=result.fees, expected=result.expected,
-                difference=result.difference, explained=explained, remaining=result.remaining, status=result.status,
-                reason=result.reason, computed_at=now))
+            # An owner confirmation may have committed while the worker was reading the reports.
+            changed = await session.execute(update(BalanceInterval).where(
+                BalanceInterval.id == interval.id, BalanceInterval.user_id == user_id,
+                BalanceInterval.computed_at.is_not_distinct_from(interval.computed_at),
+                BalanceInterval.explained.is_not_distinct_from(interval.explained),
+                BalanceInterval.remaining.is_not_distinct_from(interval.remaining)).values(computed_at=now, **values))
+            if changed.rowcount != 1:
+                continue
             await session.execute(_interval_audit(
                 interval.id, event, result.status, result.remaining, payments=result.used, reason=result.reason,
                 explanations=[e.id for e in own], expected=result.expected, previous=interval.status))
@@ -330,6 +355,8 @@ async def apply_match(user_id: int, explanation_id: int, transaction_id: int, re
             at = to_utc(tx.occurred_at)
             if not interval.start_at - boundary < at <= interval.end_at + boundary:
                 return False
+        # A vanished match still reserves its slot. It may reappear on the next read.
+        # Only its *active* part reduces the owner's explanation in recompute().
         used = (await session.execute(select(func.coalesce(func.sum(ExplanationMatch.amount), 0)).where(
             ExplanationMatch.explanation_id == explanation_id))).scalar()
         if tx.amount > explanation.amount - used:
