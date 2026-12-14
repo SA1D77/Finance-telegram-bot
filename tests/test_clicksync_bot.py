@@ -125,7 +125,7 @@ class FakeBalance:
     async def request_balance(self, user_id):
         self.requested += 1
 
-    async def explain(self, user_id, interval_id, token, kind, direction, amount, category_id=None, operation=None):
+    async def explain(self, user_id, interval_id, token, kind, direction, amount, category_id=None, operation=None, *, expected_version=None):
         if token in self.tokens:
             return 'duplicate'
         self.tokens.add(token)
@@ -363,7 +363,7 @@ async def test_a_payment_that_may_be_an_explanation_is_offered_for_linking(harne
 def test_custom_amount_parsing():
     assert bh.parse_custom_amount('50 000') == D('50000')
     assert bh.parse_custom_amount("1'250,5") == D('1250.5')
-    for bad in ('', 'много', '-5', '0', 'NaN'):
+    for bad in ('', 'много', '-5', '0', 'NaN', '0.00001', '100.001', '1e400'):
         assert bh.parse_custom_amount(bad) is None
 
 
@@ -372,3 +372,54 @@ def test_reconciliation_without_balances_says_so():
                                   {'delivered': 1, 'new': 1})
     assert 'Сверку баланса выполнить нельзя' in text
     assert 'приход 0 UZS, расход 37 000 UZS, переводы между своими 5 000 000 UZS' in text.replace(' ', ' ')
+
+
+async def test_range_requires_choice_and_confirmation_and_rejects_stale_amount(harness, fq):
+    item = fq.balance.interval
+    item.remaining = D('-500')
+    item.gap_options = [D('-2000'), D('-500')]
+    await harness.feed(make_callback('cb:v:9'))
+    assert 'Меньше на 500–2 000 сум' in plain(harness.session.requests[-2].text)
+    await harness.feed(make_callback('cb:c:9:ex:1'))
+    choice = harness.session.requests[-2]
+    assert [d for _, d in buttons_of(choice)] == ['cb:opt:9:0', 'cb:opt:9:1', 'cb:v:9']
+    await harness.feed(make_message('1000'))
+    assert 'не подходит' in harness.session.requests[-1].text
+    await harness.feed(make_callback('cb:opt:9:1'))
+    confirm = harness.session.requests[-2]
+    assert '2 000 сум' in plain(confirm.text) and not fq.balance.explained
+    [ok] = [d for _, d in buttons_of(confirm) if d.startswith('cb:ok:')]
+    item.gap_options = [D('-2100'), D('-500')]
+    await harness.feed(make_callback(ok))
+    assert harness.session.requests[-1].show_alert and not fq.balance.explained
+
+
+async def test_ambiguous_direction_has_no_booking_actions(harness, fq):
+    item = fq.balance.interval
+    item.status = 'uncertain'
+    item.gap_options = [D('-500'), D('2000')]
+    await harness.feed(make_callback('cb:v:9'))
+    view = harness.session.requests[-2]
+    assert 'Нужно проверить движения' in view.text
+    assert not any(data.startswith(('cb:k:', 'cb:have:')) for _, data in buttons_of(view))
+    await harness.feed(make_callback('cb:k:9:ex'))
+    assert harness.session.requests[-1].show_alert and not fq.balance.explained
+
+
+async def test_interval_pagination_shows_previously_inaccessible_questions(harness, fq, monkeypatch):
+    async def many(uid, now):
+        return [balance_interval(id=n) for n in range(1, 22)]
+    monkeypatch.setattr(bh.balance_queries, 'open_intervals', many)
+    await harness.feed(make_callback('cb:list:2'))
+    screen = harness.session.requests[-2]
+    assert 'Страница 3 из 3' in screen.text
+    assert {'cb:list:1', 'cb:v:21'} <= {d for _, d in buttons_of(screen)}
+
+
+async def test_cancel_discards_pending_confirmation(harness, fq):
+    await harness.feed(make_callback('cb:k:9:ow'))
+    await harness.feed(make_callback('cb:a:9'))
+    save, cancel = [d for _, d in buttons_of(harness.session.requests[-2])]
+    await harness.feed(make_callback(cancel))
+    await harness.feed(make_callback(save))
+    assert not fq.balance.explained and harness.session.requests[-1].show_alert

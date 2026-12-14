@@ -43,16 +43,18 @@ def test_pending_payments_can_be_debited_independently():
 
 
 @pytest.mark.parametrize('closing,movement,status', [
-    ('948000', mv(1, '50000', fee='1500'), 'uncertain'),            # 500 is within the disputed fee
+    ('948000', mv(1, '50000', fee='1500'), 'unexplained'),          # either 500 or 2000 is missing
     ('878500', mv(1, '50000', fee='1500'), 'unexplained'),          # 70 000 cannot be a fee of 1 500
     ('970000', mv(1, '50000', status='reversed'), 'uncertain'),
     ('930000', mv(1, '50000', status='reversed'), 'unexplained'),
     ('930000', mv(1, '50000', status='pending'), 'uncertain'),
 ])
-def test_only_a_remainder_larger_than_the_disputed_sums_is_asked_about(closing, movement, status):
+def test_only_a_known_direction_after_settlement_allows_an_explanation(closing, movement, status):
     result = run(facts(closing, [movement]))
     assert result.status == status and result.reason
-    assert ('может быть неточной' in result.reason) == (status == 'unexplained')
+    assert result.gap_options and len(result.gap_options) == 2
+    if status == 'unexplained':
+        assert result.gap_options[-1] < 0
 
 
 def test_a_sum_of_several_reversed_payments_is_not_taken_for_an_explanation():
@@ -299,3 +301,20 @@ async def test_repeated_sync_handles_only_unchanged_message_errors(monkeypatch, 
     else:
         with pytest.raises(TelegramBadRequest, match='chat not found'):
             await handlers.sync_now(callback)
+
+
+@pytest.mark.parametrize('closing, amount, status, fee, options, expected', [
+    ('948000', '50000', 'completed', '1500', [-2000, -500], 'unexplained'),
+    ('949000', '50000', 'completed', '1500', [-1000, 500], 'uncertain'),
+    ('1070000', '100000', 'reversed', None, [70000, 170000], 'unexplained'),
+    ('930000', '50000', 'reversed', None, [-70000, -20000], 'unexplained'),
+    ('930000', '50000', 'pending', None, [-70000, -20000], 'uncertain'),
+])
+def test_signed_cash_flow_alternatives(closing, amount, status, fee, options, expected):
+    result = run(facts(closing, [mv(1, amount, status=status, fee=fee)]))
+    assert result.status == expected and result.gap_options == [D(n) for n in options]
+
+
+def test_no_fictitious_intermediate_amount_for_two_fees():
+    result = run(facts('900000', [mv(1, '50000', fee='300'), mv(2, '10000', fee='1500')]))
+    assert result.gap_options == [D(-40000), D(-39700), D(-38500), D(-38200)]

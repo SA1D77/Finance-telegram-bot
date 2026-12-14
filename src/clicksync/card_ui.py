@@ -1,6 +1,6 @@
 """Owner's card overview. Buttons and text are shared by Telegram handlers and the Click worker."""
 from timeutils import format_local
-from .balance_texts import card_name, money
+from .balance_texts import card_name, gap_text, money
 
 
 def button(text, data):
@@ -53,8 +53,13 @@ def report(check, *, picker=False, prompt=False):
             if not opening:
                 lines += ['', 'Часть денег могла быть на карте ещё до начала учёта. Взять остаток Click за точку отсчёта?']
                 rows.insert(0, [button('📌 Начать с остатка Click', f'ca:preview:{card.id}')])
+            elif check.issue and check.issue.status == 'uncertain':
+                lines += ['', 'Сверка пока не завершена. Посмотрите, какие данные нужно проверить.']
+                rows.insert(0, [button('⚠️ Проверить расхождение', f'cb:v:{check.issue.id}')])
             elif check.issue:
-                if check.difference:
+                if check.issue.gap_options:
+                    lines += ['', 'Расхождение по отчёту · ' + gap_text(check.issue)]
+                elif check.difference:
                     lines += ['', 'Есть необъяснённое изменение по карте. Откройте его и укажите причину.']
                 else:
                     lines += ['', 'В отчёте Click есть расхождение. Если запись уже есть в истории, свяжите её с проверкой.']

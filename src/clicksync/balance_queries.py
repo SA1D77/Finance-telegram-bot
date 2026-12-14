@@ -19,6 +19,7 @@ from config import BASE_CURRENCY
 from middleware import service
 from user.models import User
 from timeutils import utc_now
+from . import settings
 from .balance import BalanceReply
 from .balance_recon import (ZERO, IntervalFacts, Movement, Snap, card_problem, explanation_effect, match_candidates,
                             pair_snapshots, reconcile)
@@ -250,9 +251,12 @@ async def recompute(user_id: int, now: datetime, grace: timedelta, boundary: tim
         digest = fingerprint(sorted(result.used))
         values = dict(incoming=result.incoming, outgoing=result.outgoing, fees=result.fees, expected=result.expected,
                       difference=result.difference, explained=explained, remaining=result.remaining, status=result.status,
-                      reason=result.reason, payment_digest=digest)
+                      reason=result.reason, gap_options=result.gap_options, payment_digest=digest)
         if all(getattr(interval, key) == value for key, value in values.items()):
             continue
+        if (interval.status, interval.remaining, interval.gap_options, interval.reason) != (
+                result.status, result.remaining, result.gap_options, result.reason):
+            values['notified_at'] = None
         event = ('auto_explained' if interval.status in ('unexplained', 'uncertain') and result.status in ('ok', 'explained')
                  else 'computed')
         async with _session() as session, session.begin():
@@ -266,11 +270,52 @@ async def recompute(user_id: int, now: datetime, grace: timedelta, boundary: tim
                 continue
             await session.execute(_interval_audit(
                 interval.id, event, result.status, result.remaining, payments=result.used, reason=result.reason,
-                explanations=[e.id for e in own], expected=result.expected, previous=interval.status))
+                explanations=[e.id for e in own], expected=result.expected, previous=interval.status,
+                gap_bounds=gap_bounds(result)))
     return counts
 
 
 # --- Explanations --------------------------------------------------------------------------------------------
+
+def gap_bounds(interval):
+    options = getattr(interval, 'gap_options', None)
+    return (options[0], options[-1]) if options else None
+
+
+def can_explain(interval, value):
+    """Only a known direction. A partial amount may never exceed the smallest possible gap."""
+    if not interval or interval.status != 'unexplained' or not interval.remaining or not value.is_finite() or value <= 0:
+        return False
+    choices = getattr(interval, 'gap_options', None) or [interval.remaining]
+    low, high = choices[0], choices[-1]
+    if low <= 0 <= high:
+        return False
+    return value <= min(abs(low), abs(high)) or (value if low > 0 else -value) in choices
+
+
+def version(interval):
+    return fingerprint(interval.id, interval.status, interval.remaining, getattr(interval, 'gap_options', None),
+                       interval.explained, getattr(interval, 'computed_at', None))[:20]
+
+
+async def _confirmed_reading(session, interval, explained):
+    """Re-read under the owner lock so choosing a different fee hypothesis never leaves stale totals."""
+    tx = SourceTransaction
+    rows = (await session.scalars(select(tx).where(
+        tx.user_id == interval.user_id, tx.source == SOURCE, tx.currency == interval.currency,
+        tx.missing_at.is_(None), tx.occurred_at > settings.from_utc(interval.start_at),
+        tx.occurred_at <= settings.from_utc(interval.end_at),
+        or_(tx.account.is_(None), tx.account.endswith(interval.last4))).order_by(tx.occurred_at, tx.id))).all()
+    if card_problem(interval.last4, False, [t.account for t in rows]):
+        return None
+    movements = [Movement(t.id, t.amount, t.direction, t.status, settings.to_utc(t.occurred_at), t.fee, t.fee_included)
+                 for t in rows]
+    facts = IntervalFacts(interval.start_at, interval.end_at, interval.opening, interval.closing, movements,
+                          explained=explained)
+    # Only an exact match may be committed. Non-matches, including accidental cancellation sums, stay open.
+    check = reconcile(facts, utc_now(), timedelta(0), timedelta(0))
+    return check if check.status == 'explained' and check.remaining == 0 else None
+
 
 def _existing_entries(interval):
     """Exact amount and sign in the base currency. Never offer another card's or an already linked entry."""
@@ -280,7 +325,7 @@ def _existing_entries(interval):
     explained = select(BalanceExplanation.id).where(BalanceExplanation.accounting_id == Accounting.id).exists()
     return select(Accounting).where(
         Accounting.user_id == uid, Accounting.created_at > interval.start_at, Accounting.created_at <= interval.end_at,
-        Accounting.operation_type == operation_type, Accounting.quantity == abs(interval.remaining),
+        Accounting.operation_type == operation_type, Accounting.quantity.in_([abs(v) for v in (interval.gap_options or [interval.remaining])]),
         or_(Accounting.card_last4 == interval.last4, Accounting.card_last4.is_(None)), ~linked, ~explained,
         select(User.id).where(User.id == uid, func.coalesce(func.nullif(User.currency, ''), BASE_CURRENCY) == interval.currency).exists())
 
@@ -301,14 +346,14 @@ def entry_token(interval, entry):
 
 async def explain(user_id: int, interval_id: int, token: str, kind: str, direction: str, amount: Decimal,
                   category_id: Optional[int] = None, operation: Optional[Dict[str, Any]] = None, *,
-                  existing_id: Optional[uuid.UUID] = None) -> str:
+                  existing_id: Optional[uuid.UUID] = None, expected_version: Optional[str] = None) -> str:
     """Stores the owner's explanation (and the accounting operation, when `operation` is given) atomically.
 
     'ok'; 'duplicate' when this token was confirmed before (nothing new is written); 'too_much' when the amount
     exceeds what is unexplained or goes the other way; 'stale' when the interval is gone or not open.
     """
     signed = amount if direction == 'in' else -amount
-    if amount <= 0 or direction not in ('in', 'out'):
+    if not amount.is_finite() or amount <= 0 or direction not in ('in', 'out'):
         return 'too_much'
     async with _session() as session, session.begin():
         if not await lock_owner(session, user_id):
@@ -324,17 +369,30 @@ async def explain(user_id: int, interval_id: int, token: str, kind: str, directi
         if done is not None:
             return 'duplicate'
         remaining = interval.remaining
-        if interval.status not in ('unexplained', 'uncertain') or not remaining:
+        if interval.status != 'unexplained' or not remaining or (expected_version and version(interval) != expected_version):
             return 'stale'
-        if (remaining > 0) != (signed > 0) or abs(signed) > abs(remaining):
+        if (remaining > 0) != (signed > 0) or not can_explain(interval, amount):
             return 'too_much'
+        options = interval.gap_options
+        left = remaining - signed
+        changes = {}
+        if options and signed in options:
+            matched = await _confirmed_reading(session, interval, (interval.explained or ZERO) + signed)
+            if matched is None:
+                return 'stale'
+            changes.update(incoming=matched.incoming, outgoing=matched.outgoing, fees=matched.fees,
+                           expected=matched.expected, difference=matched.difference, payment_digest=fingerprint(sorted(matched.used)),
+                           reason=matched.reason, gap_options=None)
+            left = ZERO
+        elif options:
+            changes['gap_options'] = [gap - signed for gap in options]
         operation_id = None
         if existing_id is not None:
-            if (operation or interval.status != 'unexplained' or not interval.last4 or signed != remaining or
+            if (operation or not interval.last4 or signed not in (options or [remaining]) or
                     kind != ('income' if direction == 'in' else 'expense')):
                 return 'stale'
             entry = await session.scalar(_existing_entries(interval).where(Accounting.id == existing_id).with_for_update())
-            if entry is None or token != entry_token(interval, entry):
+            if entry is None or amount != entry.quantity or token != entry_token(interval, entry):
                 return 'stale'
             operation_id, category_id = entry.id, entry.category_id
         elif operation is not None:
@@ -345,13 +403,13 @@ async def explain(user_id: int, interval_id: int, token: str, kind: str, directi
             user_id=user_id, interval_id=interval_id, token=token, kind=kind, direction=direction, amount=amount,
             currency=interval.currency, category_id=category_id, accounting_id=operation_id, created_at=utc_now())
             .returning(BalanceExplanation.id))).scalar()
-        left = remaining - signed
         await session.execute(update(BalanceInterval).where(BalanceInterval.id == interval_id).values(
             explained=(interval.explained or ZERO) + signed, remaining=left,
-            status='explained' if left == 0 else interval.status, unresolved=False if left == 0 else interval.unresolved))
+            status='explained' if left == 0 else interval.status, unresolved=False if left == 0 else interval.unresolved,
+            notified_at=None, **changes))
         await session.execute(_interval_audit(interval_id, 'explained', 'explained' if left == 0 else interval.status, left,
                                               explanation=explanation_id, kind=kind, amount=amount, category=category_id,
-                                              operation=operation_id))
+                                              operation=operation_id, reading=changes.get('payment_digest')))
     return 'ok'
 
 
@@ -371,7 +429,7 @@ async def snooze(user_id: int, interval_id: int, until: datetime) -> bool:
     async with _session() as session, session.begin():
         row = (await session.execute(update(BalanceInterval).where(
             BalanceInterval.id == interval_id, BalanceInterval.user_id == user_id,
-            BalanceInterval.status.in_(ACTIVE)).values(snoozed_until=until).returning(BalanceInterval.id))).first()
+            BalanceInterval.status.in_(ACTIVE)).values(snoozed_until=until, notified_at=None).returning(BalanceInterval.id))).first()
         if row is None:
             return False
         await session.execute(_interval_audit(interval_id, 'snoozed', until=until))
@@ -492,18 +550,18 @@ def _askable(user_id: int, now: datetime):
         BalanceSnapshot.source == SOURCE, BalanceSnapshot.card == BalanceInterval.card,
         BalanceSnapshot.currency == BalanceInterval.currency, BalanceSnapshot.observed_at >= BalanceInterval.end_at).exists()
     return and_(BalanceInterval.user_id == user_id, BalanceInterval.source == SOURCE, ~before_start,
-                BalanceInterval.status == 'unexplained', BalanceInterval.unresolved.is_(False),
+                BalanceInterval.status.in_(('unexplained', 'uncertain')), BalanceInterval.unresolved.is_(False),
                 or_(BalanceInterval.snoozed_until.is_(None), BalanceInterval.snoozed_until <= now))
 
 
 async def open_intervals(user_id: int, now: datetime) -> List[BalanceInterval]:
-    """Unexplained, not marked "Не помню" and not snoozed: the questions to the owner, by card and time."""
+    """Questions and uncertain items to check, except snoozed, dismissed or pre-opening intervals."""
     return list(await service._execute_select_command(
         select(BalanceInterval).where(_askable(user_id, now)).order_by(BalanceInterval.card, BalanceInterval.start_at)))
 
 
 async def other_intervals(user_id: int, now: datetime) -> List[BalanceInterval]:
-    """Uncertain, waiting, "Не помню" and snoozed ones: shown, but not asked about."""
+    """Waiting, dismissed, pre-opening or snoozed: visible in history, never pushed."""
     statement = select(BalanceInterval).where(
         BalanceInterval.user_id == user_id, BalanceInterval.source == SOURCE,
         BalanceInterval.status.in_(ACTIVE), ~_askable(user_id, now)).order_by(BalanceInterval.card, BalanceInterval.start_at)

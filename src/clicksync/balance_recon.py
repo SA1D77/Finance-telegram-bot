@@ -19,8 +19,8 @@ expected = opening + incoming - outgoing - fees charged on top
   moved;
 * any reading that fits exactly explains the interval (the reading is named in `reason`), except one that needs
   several reversed payments to have moved: such a sum may fit by chance, so it is `uncertain`;
-* a remainder larger than all disputed sums together (unknown fees, reversed payments) is `unexplained` whatever
-  their reading is: the owner is asked, and `reason` says how inexact the amount is;
+* compare the signed residuals across all readings, including non-contiguous amounts. A one-sided
+  difference is real even if it is smaller than a disputed fee. A mixed sign cannot justify a booking;
 * a completed payment with an unknown direction makes the result `uncertain` (the owner sets the direction
   in /click first); a transfer between own cards is a real movement of this card's balance and counts as
   any payment.
@@ -79,6 +79,7 @@ class IntervalResult:
     difference: Optional[Decimal] = None
     remaining: Optional[Decimal] = None
     reason: Optional[str] = None
+    gap_options: Optional[List[Decimal]] = None
     used: List[int] = field(default_factory=list)       # ids of the payments counted in the base reading
 
 
@@ -180,12 +181,14 @@ def reconcile(facts: IntervalFacts, now: datetime, grace: timedelta, boundary: t
         base.status = 'explained' if facts.explained else 'ok'
         return base
     by_chance = False
+    gaps = None
     if has_pending or has_reversed or has_unknown_fee:
         readings = _possible_readings(inside)
         if readings is None:
             base.reason = 'слишком много вариантов списаний и комиссий: нельзя однозначно сверить баланс'
             return base
         target_net = facts.closing - facts.opening - facts.explained
+        gaps = sorted(target_net - net for net in readings)
         matching = readings.get(target_net)
         by_chance = matching is not None and matching[-1] > 1
         if matching is not None and not by_chance:
@@ -224,25 +227,25 @@ def reconcile(facts: IntervalFacts, now: datetime, grace: timedelta, boundary: t
             base.reason = ('платёж около момента проверки баланса мог попасть в соседний промежуток: '
                            'разница совпадает с его суммой')
             return base
+    if gaps and len(gaps) > 1:
+        base.gap_options = gaps
     if by_chance:
         base.reason = ('разница совпадает с суммой нескольких отменённых платежей: это может быть случайностью, '
                        'проверьте их в Click')
         return base
     if has_pending:
-        base.reason = 'есть платежи «в обработке», а разница ими не объясняется'
+        base.reason = 'есть платежи «в обработке». Дождитесь окончательного статуса в Click.'
         return base
-    if has_unknown_fee or has_reversed:
-        disputed = sum((m.amount + (m.fee or ZERO) if m.status == 'reversed' else m.fee for m in inside
-                        if m.status == 'reversed' or (m.status != 'failed' and m.fee and m.fee_included is None)), ZERO)
-        doubts = ['неизвестно, включены ли комиссии в суммы'] if has_unknown_fee else []
+    if base.gap_options:
+        doubts = []
+        if has_unknown_fee:
+            doubts.append('входит ли комиссия в сумму')
         if has_reversed:
-            doubts.append('есть отменённые платежи с неясным движением денег')
-        why = ' и '.join(doubts)
-        if abs(remaining) <= disputed:
-            base.reason = why
+            doubts.append('прошло ли списание или зачисление при отмене')
+        base.reason = 'Проверьте в Click, ' + ' и '.join(doubts) + '.'
+        if gaps[0] <= 0 <= gaps[-1]:
+            base.reason += ' Пока неизвестно, больше денег на карте или меньше.'
             return base
-        # No reading of the disputed sums can cover the remainder: something is missing for certain.
-        base.reason = f'сумма может быть неточной (не более чем на {disputed.normalize():f}): {why}'
     base.status = 'unexplained'
     return base
 

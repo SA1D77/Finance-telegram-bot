@@ -2,6 +2,7 @@
 
 Corrections are explicit, reversible starting points. No accounting entries are created here.
 """
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import timedelta
 from decimal import Decimal
@@ -14,7 +15,7 @@ from config import BASE_CURRENCY
 from timeutils import utc_now
 from user.models import User
 from . import queries, settings
-from .balance_recon import ZERO, card_problem
+from .balance_recon import ZERO, IntervalFacts, Movement, card_problem, reconcile
 from .core import fingerprint
 from .models import (BalanceExplanation as Explanation, BalanceInterval as Interval, BalanceObservation,
                      BalanceSnapshot as Snapshot, CardOpening, ExplanationMatch, SourceTransaction as Tx, SyncState)
@@ -67,6 +68,52 @@ def _window(column, start, end):
     return and_(column > start, column <= end) if start else column <= end
 
 
+def _verified_movements(intervals, txs, currency):
+    """Reuse a settled interval only when the current report still yields the same reading.
+
+    A fee charged on top or an unbooked reversal may affect the card but may not create a new
+    accounting entry. Never infer a reversal of a previously recorded expense or pending transfer.
+    """
+    times = [tx.occurred_at for tx in txs]
+    covered, adjustment = set(), ZERO
+    for interval in intervals:
+        if interval.status not in ('ok', 'explained') or interval.fees is None:
+            continue
+        first = bisect_right(times, settings.from_utc(interval.start_at))
+        last = bisect_right(times, settings.from_utc(interval.end_at))
+        group = txs[first:last]
+        disputed = {t.id for t in group if _disputed(t)}
+        if not disputed or disputed & covered:
+            continue
+        if any(t.currency != currency or not t.account or
+               (t.status == 'completed' and t.delivery == 'new') or
+               (t.status == 'reversed' and t.delivery not in ('new', 'ignored')) or
+               t.status not in ('completed', 'reversed') for t in group):
+            continue
+        movements = [Movement(t.id, t.amount, t.direction, t.status, settings.to_utc(t.occurred_at),
+                              t.fee, t.fee_included) for t in group]
+        facts = IntervalFacts(interval.start_at, interval.end_at, interval.opening, interval.closing, movements,
+                              explained=interval.explained or ZERO)
+        match = reconcile(facts, interval.end_at, timedelta(0), timedelta(0))
+        if (match.status != interval.status or match.fees != interval.fees or
+                interval.payment_digest != fingerprint(sorted(match.used)) or
+                match.incoming != interval.incoming or match.outgoing != interval.outgoing):
+            continue
+        covered.update(disputed)
+        # Known fees on settled payments are applied by the normal ledger loop below.
+        adjustment -= match.fees
+        for t in group:
+            if t.status == 'completed' and t.fee and t.fee_included is False:
+                adjustment += t.fee
+            if t.status == 'reversed' and t.id in match.used:
+                adjustment += t.amount if t.direction == 'in' else -t.amount
+    return covered, adjustment
+
+
+def _disputed(tx):
+    return tx.status == 'reversed' or (tx.fee and tx.fee_included is None)
+
+
 async def _totals(session, user_id, check, now):
     """Never infer a card for cash entries. A linked receipt or split explanation counts exactly once."""
     card = check.current
@@ -104,19 +151,35 @@ async def _totals(session, user_id, check, now):
             Explanation.kind.in_(('own_transfer', 'adjustment')), _window(Interval.end_at, start, end)))
 
     txs = (await session.execute(
-        select(Tx.account, Tx.currency, Tx.status, Tx.delivery, Tx.direction, Tx.fee, Tx.fee_included, Tx.amount,
+        select(Tx.id, Tx.occurred_at, Tx.account, Tx.currency, Tx.status, Tx.delivery, Tx.direction, Tx.fee, Tx.fee_included, Tx.amount,
                ExplanationMatch.id.label('matched')).outerjoin(ExplanationMatch, ExplanationMatch.transaction_id == Tx.id)
         .where(_scope(Tx, user_id), Tx.missing_at.is_(None), Tx.status != 'failed',
                or_(Tx.account.is_(None), Tx.account.endswith(suffix)),
-               _window(Tx.occurred_at, start_local, end_local)))).all()
+               _window(Tx.occurred_at, start_local, end_local)).order_by(Tx.occurred_at, Tx.id))).all()
     check.uncertain = card_problem(suffix, False, [tx.account for tx in txs]) or ''
+    unknown = {tx.id for tx in txs if _disputed(tx)}
+    issues = []
+    if check.opening:
+        statement = select(Interval).where(same_interval, Interval.start_at >= start, Interval.end_at <= end)
+        if not unknown:
+            statement = statement.where(Interval.status.in_(('unexplained', 'uncertain', 'waiting')))
+        intervals = (await session.scalars(statement.order_by(Interval.end_at))).all()
+        issues = [i for i in intervals if i.status in ('unexplained', 'uncertain', 'waiting')]
+        if unknown and not check.uncertain:
+            covered, extra = _verified_movements(intervals, txs, card.currency)
+            unknown -= covered
+            check.adjustments += extra
+    if unknown:
+        check.uncertain = 'Проверьте, включена ли комиссия в сумму платежа.'
     for tx in txs:
         if not tx.account or tx.currency != card.currency:
             check.uncertain = 'Есть платёж с неясной картой или валютой.'
             continue
         if tx.delivery == 'new' and tx.status in queries.OFFERABLE:
             check.pending += 1
-        if tx.status != 'completed' or tx.direction not in ('in', 'out') or (tx.fee and tx.fee_included is None):
+        if tx.status == 'reversed' and tx.id not in unknown:
+            continue
+        if tx.status != 'completed' or tx.direction not in ('in', 'out'):
             check.uncertain = 'Проверьте статус, направление или комиссию платежей в Click.'
             continue
         if tx.delivery == 'ignored' and tx.matched is None:
@@ -126,12 +189,10 @@ async def _totals(session, user_id, check, now):
 
     if check.opening:
         # Use the existing explanation flow only for the actual interval involved.
-        issues = (await session.scalars(select(Interval).where(
-            same_interval, _window(Interval.end_at, start, end),
-            Interval.status.in_(('unexplained', 'uncertain', 'waiting')))
-            .order_by(Interval.end_at))).all()
         visible = [i for i in issues if not i.unresolved and (not i.snoozed_until or i.snoozed_until <= now)]
         check.issue = next((i for i in visible if i.status == 'unexplained'), None)
+        if not check.issue:
+            check.issue = next((i for i in visible if i.status == 'uncertain'), None)
         if not check.issue and issues:
             check.uncertain = ('Выберите дату начала импорта, чтобы проверить движения.' if check.needs_reports else
                                'Есть отложенный вопрос по карте.' if not visible else

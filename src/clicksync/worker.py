@@ -179,7 +179,7 @@ async def _card_result(user_id, notify, manual, counts):
         questions = len(await balance_queries.open_intervals(user_id, utc_now()))
         if questions:
             text += f'\n\nНеясных изменений баланса · {questions}'
-        elif not snapshots:
+        elif not snapshots and not counts.get('uncertain'):
             text += '\n\nНеясных изменений нет.'
         if counts.get('waiting'):
             text += f'\nЖдут отчёта Click · {counts["waiting"]}'
@@ -196,19 +196,30 @@ async def send_review(user_id: int, notify: Notifier, today: date) -> bool:
     claimed = await balance_queries.claim_review(user_id, today)
     if claimed is None:
         return False
-    now = utc_now()
-    asked = await balance_queries.open_intervals(user_id, now)
-    others = await balance_queries.other_intervals(user_id, now)
-    if not asked:
-        return True     # nothing to ask: the day counts as reviewed, no message
-    rows = [[{'text': f'❓ {card_name(i.last4, i.card)} {settings.from_utc(i.end_at):%d.%m}', 'callback_data': f'cb:v:{i.id}'}]
-            for i in asked[:8]]
-    rows.append([{'text': '⚖️ Все промежутки', 'callback_data': 'cb:list'}])
-    if not await notify(review_text(asked, others, settings.from_utc), {'inline_keyboard': rows}):
-        await balance_queries.release_review(user_id, today, claimed)
-        return False
-    await balance_queries.mark_intervals_notified(user_id, [i.id for i in asked])
-    return True
+    delivered = False
+    try:
+        now = utc_now()
+        active = await balance_queries.open_intervals(user_id, now)
+        # Uncertain periods need a warning, not a daily demand to invent an operation.
+        asked = [i for i in active if i.status == 'unexplained' or i.notified_at is None]
+        if not asked:
+            delivered = True
+            return True
+        asked.sort(key=lambda i: getattr(i, 'notified_at', None) is not None)
+        others = await balance_queries.other_intervals(user_id, now)
+        rows = []
+        for i in asked[:8]:
+            mark = '⚠️' if i.status == 'uncertain' else '❓'
+            label = f'{mark} {card_name(i.last4, i.card)} · {settings.from_utc(i.end_at):%d.%m %H:%M}'
+            rows.append([{'text': label, 'callback_data': f'cb:v:{i.id}'}])
+        rows.append([{'text': '⚖️ Все проверки', 'callback_data': 'cb:list'}])
+        delivered = await notify(review_text(asked, others, settings.from_utc), {'inline_keyboard': rows})
+        if delivered:
+            await balance_queries.mark_intervals_notified(user_id, [i.id for i in asked[:8]])
+        return delivered
+    finally:
+        if not delivered:
+            await balance_queries.release_review(user_id, today, claimed)
 
 
 async def run_once(user_id: int, adapter_factory: Callable[[], Awaitable[ClickAdapter]], notify: Notifier,

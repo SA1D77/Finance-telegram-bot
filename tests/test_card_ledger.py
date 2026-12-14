@@ -435,3 +435,121 @@ async def test_switching_the_confirmed_card_and_undo_restores_prior_origin(db):
     assert (await ledger.compare(OWNER, now=T1)).opening.amount == D('6455.78')
     assert await ledger.undo(OWNER, key)
     assert (await ledger.compare(OWNER, now=T1)).opening.last4 == '6104'
+
+
+async def disputed_fee(closing='948000'):
+    category = await setup()
+    await start()
+    at = T0 + timedelta(hours=2)
+    op = await record(category, at, '50000')
+    tx = await _payment('50000', settings.from_utc(at))
+    assert await queries.link(OWNER, tx, op)
+    await service._execute_insert_update_delete_command(update(Tx).where(Tx.id == tx).values(fee=D('1500')))
+    await snapshot(T1, closing)
+    await bq.build_intervals(OWNER)
+    await bq.recompute(OWNER, LATER, **TIMING)
+    return category, (await bq.open_intervals(OWNER, LATER))[0]
+
+
+@pg
+@pytest.mark.parametrize('choice,fees', [('500', '1500'), ('2000', '0')])
+async def test_owner_checks_a_fee_range_then_links_an_existing_expense_once(db, choice, fees):
+    category, issue = await disputed_fee()
+    assert issue.gap_options == [D('-2000'), D('-500')]
+    check = await ledger.compare(OWNER, now=T1)
+    assert '500–2 000 сум' in card_ui.report(check)[0]
+    entry = await record(category, T0 + timedelta(hours=3), choice, None)
+    [candidate] = await bq.existing_entries(issue)
+    assert candidate.id == entry
+    token = bq.entry_token(issue, candidate)
+    assert await bq.explain(OWNER, issue.id, token, 'expense', 'out', D(choice), existing_id=entry) == 'ok'
+    assert await bq.explain(OWNER, issue.id, token, 'expense', 'out', D(choice), existing_id=entry) == 'duplicate'
+    for _i in range(2):
+        settled = await bq.get_interval(OWNER, issue.id)
+        assert (settled.gap_options, settled.remaining, settled.status, settled.fees) == (None, D(0), 'explained', D(fees))
+        result = await ledger.compare(OWNER, now=T1)
+        assert result.adjustments == -D(fees) and result.expected == D('948000') and not result.uncertain
+        assert len(await service._execute_select_command(select(Accounting))) == 2
+        await bq.recompute(OWNER, LATER, **TIMING)
+
+
+@pg
+async def test_partial_not_invented_gap_and_stale_confirm(db):
+    _, item = await disputed_fee()
+    version = bq.version(item)
+    assert await bq.explain(OWNER, item.id, 'bad', 'adjustment', 'out', D('1000')) == 'too_much'
+    assert await bq.explain(OWNER, item.id, 'part', 'adjustment', 'out', D('100')) == 'ok'
+    updated = await bq.get_interval(OWNER, item.id)
+    assert updated.gap_options == [D('-1900'), D('-400')]
+    assert await bq.explain(OWNER, item.id, 'old', 'adjustment', 'out', D('400'), expected_version=version) == 'stale'
+    assert await bq.explain(OWNER, item.id, 'rest', 'adjustment', 'out', D('1900'), expected_version=bq.version(updated)) == 'ok'
+    assert (await ledger.compare(OWNER, now=T1)).difference == 0
+
+
+@pg
+async def test_mixed_direction_is_visible_but_cannot_be_booked_and_can_be_snoozed(db, monkeypatch):
+    _, item = await disputed_fee('949000')
+    assert item.status == 'uncertain' and item.gap_options == [D('-1000'), D('500')]
+    assert await bq.explain(OWNER, item.id, 'test', 'expense', 'in', D('500')) == 'stale'
+    notify = AsyncMock(return_value=True)
+    monkeypatch.setattr(worker, 'utc_now', lambda: LATER)
+    await worker.send_review(OWNER, notify, LATER.date())
+    assert 'Нужно проверить' in notify.await_args.args[0]
+    await worker.send_review(OWNER, notify, LATER.date() + timedelta(days=1))
+    assert notify.await_count == 1
+    assert await bq.snooze(OWNER, item.id, LATER + timedelta(hours=2))
+    assert await bq.open_intervals(OWNER, LATER) == []
+    monkeypatch.setattr(worker, 'utc_now', lambda: LATER + timedelta(days=2))
+    await worker.send_review(OWNER, notify, LATER.date() + timedelta(days=2))
+    assert notify.await_count == 2
+
+
+@pg
+@pytest.mark.parametrize('choice,adjustment', [('20000', '-50000'), ('70000', '0')])
+async def test_reversed_payment_only_moves_card_in_the_matching_reading(db, choice, adjustment):
+    category = await setup()
+    await start()
+    await _payment('50000', settings.from_utc(T0 + timedelta(hours=1)), status='reversed')
+    await snapshot(T1, '930000')
+    await bq.build_intervals(OWNER)
+    await bq.recompute(OWNER, LATER, **TIMING)
+    [item] = await bq.open_intervals(OWNER, LATER)
+    assert item.gap_options == [D('-70000'), D('-20000')]
+    operation = bq.operation_values(D(choice), Kind.expenditure, 'Тест', T1, None, None, None)
+    assert await bq.explain(OWNER, item.id, 'confirmed', 'expense', 'out', D(choice), category, operation) == 'ok'
+    await bq.recompute(OWNER, LATER, **TIMING)
+    check = await ledger.compare(OWNER, now=T1)
+    assert check.adjustments == D(adjustment) and check.entries == -D(choice)
+    assert not check.uncertain and check.difference == 0
+
+
+@pg
+async def test_click_manual_check_and_daily_review_never_hide_small_shortfall(db, monkeypatch):
+    _, issue = await disputed_fee()
+    await bq.request_balance(OWNER)
+    monkeypatch.setattr(worker, 'utc_now', lambda: LATER)
+    monkeypatch.setattr(ledger, 'utc_now', lambda: LATER)
+    adapter = AsyncMock()
+    adapter.read_balance.return_value = reply((CARD, '948000')), 131
+    notify = AsyncMock(return_value=True)
+    assert await worker.check_balance(OWNER, AsyncMock(return_value=adapter), notify)
+    text, markup = notify.await_args.args
+    assert 'Неясных изменений нет' not in text and '500–2 000 сум' in text
+    assert markup['inline_keyboard'][0][0]['callback_data'] == f'cb:v:{issue.id}'
+    assert await worker.send_review(OWNER, notify, LATER.date())
+    assert '500–2 000 сум' in notify.await_args.args[0]
+    assert notify.await_count == 2
+
+
+@pg
+async def test_review_retries_exceptions_and_limits_messages(db, monkeypatch):
+    _, issue = await disputed_fee()
+    monkeypatch.setattr(worker, 'utc_now', lambda: LATER)
+    notify = AsyncMock(side_effect=TimeoutError)
+    with pytest.raises(TimeoutError):
+        await worker.send_review(OWNER, notify, LATER.date())
+    notify = AsyncMock(return_value=True)
+    monkeypatch.setattr(bq, 'open_intervals', AsyncMock(return_value=[issue] * 100))
+    assert await worker.send_review(OWNER, notify, LATER.date())
+    text, keyboard = notify.await_args.args
+    assert len(text) < 4096 and '92' in text and len(keyboard['inline_keyboard']) == 9

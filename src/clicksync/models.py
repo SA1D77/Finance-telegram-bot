@@ -6,7 +6,7 @@ what the user decided to record. `delivery` links the two.
 from sqlalchemy import (
     BigInteger, Boolean, Column, Date, ForeignKey, Index, Integer, Numeric, String, Text, TIMESTAMP, UniqueConstraint
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 
 from accounting.models import Accounting
 from timeutils import utc_now
@@ -222,6 +222,7 @@ class BalanceInterval(Base):
     difference = Column(SOURCE_MONEY, nullable=True)     # closing - expected, before the owner's explanations
     explained = Column(SOURCE_MONEY, nullable=True)      # signed sum of explanations not matched to the source
     remaining = Column(SOURCE_MONEY, nullable=True)      # difference - explained
+    gap_options = Column(ARRAY(SOURCE_MONEY), nullable=True)  # distinct signed residuals if the amount is uncertain
     status = Column(String(12), nullable=False, default='waiting')
     reason = Column(Text, nullable=True)                 # why uncertain / a note on how it fits
     payment_digest = Column(String(64), nullable=True)
