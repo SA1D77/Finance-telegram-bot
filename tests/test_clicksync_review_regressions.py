@@ -318,3 +318,14 @@ def test_signed_cash_flow_alternatives(closing, amount, status, fee, options, ex
 def test_no_fictitious_intermediate_amount_for_two_fees():
     result = run(facts('900000', [mv(1, '50000', fee='300'), mv(2, '10000', fee='1500')]))
     assert result.gap_options == [D(-40000), D(-39700), D(-38500), D(-38200)]
+
+
+def test_every_offered_amount_settles_the_interval():
+    movements = [mv(1, '10000', status='reversed'), mv(2, '15000', status='reversed'), mv(3, '5000', fee='300')]
+    result = run(facts('925000', movements))
+    assert result.status == 'unexplained'
+    # -45000 and -44700 would need both reversed payments to have moved.
+    assert result.gap_options == [D(n) for n in (-70000, -69700, -60000, -59700, -55000, -54700)]
+    for gap in result.gap_options:
+        settled = run(facts('925000', movements, explained=str(gap)))
+        assert (settled.status, settled.remaining) == ('explained', D(0))

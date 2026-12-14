@@ -92,12 +92,12 @@ async def _card(user_id: int, batch: Dict[str, Any]):
     when = to_local(datetime.fromisoformat(item['created_at'])).strftime('%d.%m.%Y %H:%M')
     text = _('🧾 Платёж {number} из {total}').format(number=batch['index'] + 1, total=len(batch['items']))
     text += f"\n{sign} <b>{fmt(item['amount'])}</b>"
+    if item.get('original'):
+        text += f" ({fmt(item['original']['amount'], item['original']['currency'])})"
     if item.get('card'):
         text += f"\n💳 ••••{item['card']}"
     if item.get('occurrence', 1) > 1:
         text += '\n⚠️ ' + _('Похожий платёж в ту же минуту. Проверьте перед записью.')
-    if item.get('original'):
-        text += f" ({fmt(item['original']['amount'], item['original']['currency'])})"
     if item.get('merchant'):
         text += f"\n🔹 {escape(item['merchant'])}"
     text += f'\n🕘 {when}\n\n' + _('Введите категорию')

@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from accounting.models import OperationType
+from i18n import i18n
 from statements import handlers as st
 from statements.parser import looks_like_statement, parse_statement
 
@@ -234,3 +235,20 @@ async def test_apostrophe_amounts_in_quick_entry():
 
     assert parse_quick_entry("200'000 кафе").amount == D('200000.00')
     assert parse_amount('1’500’000') == D('1500000.00')
+
+
+async def test_original_amount_stays_next_to_the_converted_one(monkeypatch):
+    async def nothing(*args):
+        return None
+
+    async def no_categories(*args):
+        return []
+    monkeypatch.setattr(st, 'category_for_merchant', nothing)
+    monkeypatch.setattr(st, '_show_all_categories', no_categories)
+    item = {'type': 'expenditure', 'amount': '126000', 'card': '6104', 'occurrence': 2, 'operation_id': 'ab' * 16,
+            'merchant': 'SHOP', 'created_at': '2026-12-01T10:00:00', 'original': {'amount': '10', 'currency': 'USD'}}
+    with i18n.context(), i18n.use_locale('ru'):
+        text, _markup = await st._card(USER_ID, {'items': [item], 'index': 0})
+    lines = text.splitlines()
+    assert '126\xa0000' in lines[1] and lines[1].endswith('($10)')
+    assert lines[2] == '💳 ••••6104' and lines[3].endswith('Проверьте перед записью.')

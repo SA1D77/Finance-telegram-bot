@@ -246,6 +246,9 @@ def reconcile(facts: IntervalFacts, now: datetime, grace: timedelta, boundary: t
         if gaps[0] <= 0 <= gaps[-1]:
             base.reason += ' Пока неизвестно, больше денег на карте или меньше.'
             return base
+        # Offer only amounts that would settle the interval: one that needs several reversed payments to have
+        # moved is refused as a possible coincidence (see by_chance). It may still be given as a partial answer.
+        base.gap_options = [gap for gap in gaps if readings[target_net - gap][-1] <= 1]
     base.status = 'unexplained'
     return base
 

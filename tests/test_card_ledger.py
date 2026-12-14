@@ -553,3 +553,21 @@ async def test_review_retries_exceptions_and_limits_messages(db, monkeypatch):
     assert await worker.send_review(OWNER, notify, LATER.date())
     text, keyboard = notify.await_args.args
     assert len(text) < 4096 and '92' in text and len(keyboard['inline_keyboard']) == 9
+
+
+@pg
+async def test_amount_that_needs_several_reversals_is_not_offered_and_never_settles(db):
+    category = await setup()
+    await start()
+    for hour, amount in ((1, '10000'), (2, '15000')):
+        await _payment(amount, settings.from_utc(T0 + timedelta(hours=hour)), status='reversed')
+    await snapshot(T1, '930000')
+    await bq.build_intervals(OWNER)
+    await bq.recompute(OWNER, LATER, **TIMING)
+    [item] = await bq.open_intervals(OWNER, LATER)
+    assert item.gap_options == [D('-70000'), D('-60000'), D('-55000')]
+    operation = bq.operation_values(D('45000'), Kind.expenditure, 'Тест', T1, None, None, None)
+    assert await bq.explain(OWNER, item.id, 'part', 'expense', 'out', D('45000'), category, operation) == 'ok'
+    await bq.recompute(OWNER, LATER, **TIMING)
+    assert (await bq.get_interval(OWNER, item.id)).status == 'uncertain'
+    assert len(await service._execute_select_command(select(Accounting))) == 1
