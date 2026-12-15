@@ -1,6 +1,6 @@
 # Личный учёт и план до зарплаты
 
-Ветка `codex/finance-review` объединяет [личный учёт и стартовый остаток](https://github.com/SA1D77/Finance-telegram-bot/commit/3bba2564d9ca00c60bc9b38efda65e3a8f615fae) с [исправлениями импорта Click из PR №7](https://github.com/SA1D77/Finance-telegram-bot/commit/c61c4b495ceb1891336d65e735e034ff0467af26). Команды `/payday`, `/balance` и `/click` доступны владельцу в личном чате.
+Здесь описаны аналитика, сверка карты с Click и план до зарплаты. Команды `/payday`, `/balance` и `/click` доступны владельцу в личном чате.
 
 ## Как читать аналитику
 

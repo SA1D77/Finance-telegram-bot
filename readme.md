@@ -17,7 +17,7 @@ Manage your finances with ease with the help of the telegram bot **Finance Contr
 
 📊 **Reports and Analysis:** Get clear reports on the state of your finances. View the data in the form of convenient tables and visual pie charts. This will help you better understand where your money is going and how to increase your income.
 
-🌐 **Language change:** Now you can choose a convenient interface language. Russian 🇷🇺, Belarusian 🇧🇾 and English 🇬🇧 languages are available to make interaction with the bot as comfortable as possible.
+🌐 **Language change:** Now you can choose a convenient interface language. Russian 🇷🇺, Uzbek 🇺🇿, Belarusian 🇧🇾 and English 🇬🇧 languages are available to make interaction with the bot as comfortable as possible.
 
 ⚡ **Quick entry:** type `500 кафе обед` (expense with a comment), `+50000 зарплата` (income) or `1200+350*2 продукты` (calculator, shown before saving). Unknown or similar categories are confirmed with buttons; `FEATURE_QUICK_INPUT=0` turns it off. The calculator also works in the amount step of the buttons.
 
@@ -54,19 +54,19 @@ Manage your finances with ease with the help of the telegram bot **Finance Contr
 ## How to get started
 
 1. **Launching the bot**: After clicking on the `start` button, we are   greeted with a greeting and a button panel appears to control the bot.
-![Start](https://github.com/KonstantinS343/Finance-telegram-bot/blob/main/images/start.gif)
+![Start](images/start.gif)
 
 2. **Create categories:**  Use the appropriate buttons to create/delete personalized categories.
-![Categories](https://github.com/KonstantinS343/Finance-telegram-bot/blob/main/images/categoris.gif)
+![Categories](images/categoris.gif)
 
 3. **Add operations:** Send the bot information about your income 💰 and expenses 💸 using the appropriate buttons. Specify the amount and select the appropriate category.
-![Money](https://github.com/KonstantinS343/Finance-telegram-bot/blob/main/images/money.gif)
+![Money](images/money.gif)
 
 4. **Change the language:** Select a convenient interface language using the settings button (there is also reference information there). Now you can interact with the bot in your preferred language.
-![Settings](https://github.com/KonstantinS343/Finance-telegram-bot/blob/main/images/settings.gif)
+![Settings](images/settings.gif)
 
 5. **Get reports:** Use the `/report` command to get reports on your finances. View data in the form of tables 📊 and pie charts 📈 to better manage your budget.
-![Report](https://github.com/KonstantinS343/Finance-telegram-bot/blob/main/images/report.gif)
+![Report](images/report.gif)
 
 ## Customization
 
@@ -74,7 +74,7 @@ Manage your finances with ease with the help of the telegram bot **Finance Contr
 
 Copy 📜 `src/.env.example` to `src/.env` and fill it in. Every variable is described there; there are no default passwords.
 
-- `OWNER_ID` is required: your numeric Telegram id (ask @userinfobot). The bot answers only this user; updates from anyone else are dropped without a reply. Without it the bot refuses to start.
+- `OWNER_ID` is required: your numeric Telegram id (ask @userinfobot). With `ACCESS_MODE=owner` (the default for new installations) the bot answers only this user and drops updates from anyone else without a reply; with `ACCESS_MODE=public` everyone gets a separate ledger. Without `OWNER_ID` the bot refuses to start.
 - `REDIS_PASSWORD` is required by docker compose. Redis db 3 is the cache, db 4 keeps FSM dialog states, the Celery broker uses the db from `CELERY_PORT`.
 - Generate passwords with `python -c "import secrets; print(secrets.token_urlsafe(32))"`.
 
@@ -120,11 +120,17 @@ cd ..
 python src/main.py
 ```
 
-In the `src` folder in terminal 2:
+In the `src` folder, terminal 2 runs the tasks (budget alerts, reports, backups) and terminal 3 schedules them (recurring operations, the daily backup, the 09:00 summary):
 
 ```sh
-celery -A celery_app:celery worker --loglevel=INFO 
+celery -A celery_app:celery worker --loglevel=INFO
 ```
+
+```sh
+celery -A celery_app:celery beat --loglevel=INFO
+```
+
+With `FEATURE_CLICK_SYNC=1`, run `python -m clicksync.worker` from `src` as well (see [CLICK.md](CLICK.md)). Docker starts all of these for you.
 
 #### In docker
 
@@ -160,4 +166,4 @@ Tests feed updates through the real dispatcher with a mocked Telegram session, s
 
 ## License
 
-This Telegram bot is open source and available under the [MIT License](LICENCE).
+This Telegram bot is open source and available under the [MIT License](LICENSE).
