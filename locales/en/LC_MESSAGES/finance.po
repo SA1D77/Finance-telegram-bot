@@ -1298,3 +1298,126 @@ msgstr "No exchange rate for: {count}."
 #: src/statements
 msgid "Нашёл платежей: {count}. Выберите категорию для каждого."
 msgstr "Found {count} payment(s). Choose a category for each."
+
+msgid "💱 Выберите валюту учёта. Изменить её можно до первой записи или финансового плана."
+msgstr "💱 Choose your base currency. You can change it before adding your first entry or financial plan."
+
+msgid "После первой записи, бюджета, цели или регулярного платежа валюта учёта фиксируется."
+msgstr "The base currency is locked after the first entry, budget, goal or recurring payment."
+
+msgid "Валюта учёта закреплена за вашими операциями и планами. Для пересчёта откройте «Курсы»."
+msgstr "Your existing entries and plans use this currency. See Rates for exchange rates."
+
+msgid "Похожий платёж в ту же минуту. Проверьте перед записью."
+msgstr "Similar payment in the same minute. Check before saving."
+
+#, python-brace-format
+msgid "Больше всего · {name} · {amount} ({share})"
+msgstr "Top category · {name} · {amount} ({share})"
+
+#, python-brace-format
+msgid "Всего <b>{amount}</b> · операций {n}"
+msgstr "Total <b>{amount}</b> · transactions {n}"
+
+#, python-brace-format
+msgid "До конца месяца, включая сегодня · {days} дн."
+msgstr "Days left including today · {days}"
+
+#, python-brace-format
+msgid "Доходы минус расходы · {amount}"
+msgstr "Income less expenses · {amount}"
+
+msgid "За прошлый период расходов в учёте нет."
+msgstr "No expenses recorded for the previous period."
+
+#, python-brace-format
+msgid "Изменение · {amount}"
+msgstr "Change · {amount}"
+
+#, python-brace-format
+msgid "Итог за период · {amount}"
+msgstr "Net for the period · {amount}"
+
+msgid "Нажмите на категорию, чтобы увидеть операции."
+msgstr "Tap a category to see its transactions."
+
+msgid "Общий бюджет исчерпан."
+msgstr "Your overall budget is used up."
+
+#, python-brace-format
+msgid "Ориентир в день · {amount}"
+msgstr "Daily guide · {amount}"
+
+#, python-brace-format
+msgid "Остаток бюджета · {amount}"
+msgstr "Budget remaining · {amount}"
+
+msgid "По записям этого месяца свободного дохода нет."
+msgstr "No income left after this month’s recorded expenses."
+
+#, python-brace-format
+msgid "Прогноз при таком темпе · {amount}"
+msgstr "Projected monthly spending at this pace · {amount}"
+
+msgid "Расчёт по записям за месяц. Остаток карты смотрите в «Балансе»."
+msgstr "Based on this month’s records. See Balance for your card balance."
+
+#, python-brace-format
+msgid "С начала месяца по {day}"
+msgstr "Month to date · through {day}"
+
+msgid "Сначала крупные"
+msgstr "Largest first"
+
+msgid "Сначала новые"
+msgstr "Most recent first"
+
+msgid "Текущий месяц"
+msgstr "This month"
+
+#, python-brace-format
+msgid "операций {n}"
+msgstr "transactions {n}"
+
+msgid "↓ По дате"
+msgstr "↓ By date"
+
+msgid "↓ По сумме"
+msgstr "↓ By amount"
+
+msgid "↩️ К итогам месяца"
+msgstr "↩️ Monthly overview"
+
+msgid "💰 Источники дохода"
+msgstr "💰 Income sources"
+
+msgid "💰 Поступления"
+msgstr "💰 Income"
+
+msgid "💸 К расходам"
+msgstr "💸 View expenses"
+
+msgid "💸 Категории расходов"
+msgstr "💸 Expense categories"
+
+msgid "📅 Итоги месяца"
+msgstr "📅 Monthly results"
+
+msgid "📅 План до конца месяца"
+msgstr "📅 Month-end plan"
+
+#, python-brace-format
+msgid "📊 Расходы за первые {days} дн."
+msgstr "📊 Spending in the first {days} days"
+
+msgid "📊 Сравнить"
+msgstr "📊 Compare"
+
+msgid "🔄 Обновить"
+msgstr "🔄 Refresh"
+
+msgid "🧾 Операции"
+msgstr "🧾 Transactions"
+
+msgid "🧾 Расходы"
+msgstr "🧾 Expenses"

@@ -58,7 +58,7 @@ class BotMessage:
 class Port(Protocol):
     """The Telegram side: the chat with the source bot as seen by the owner's account."""
 
-    async def send(self, text: str) -> None:
+    async def send(self, text: str) -> Optional[int]:
         ...
 
     async def recent(self, limit: int = 8) -> List[BotMessage]:
@@ -97,7 +97,8 @@ def previous_month(month: Tuple[int, int]) -> Tuple[int, int]:
 class ClickAdapter:
     def __init__(self, port: Port, profile: Profile, download_dir: Optional[Path] = None, step_delay: float = 2.0,
                  reply_timeout: float = 25.0, file_timeout: float = 600.0,
-                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> None:
+                 sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+                 on_month: Optional[Callable[[date], Awaitable[None]]] = None) -> None:
         self.port = port
         self.profile = profile
         self.download_dir = download_dir
@@ -105,6 +106,7 @@ class ClickAdapter:
         self.reply_timeout = reply_timeout
         self.file_timeout = file_timeout
         self.sleep = sleep
+        self.on_month = on_month
         self.view: Optional[BotMessage] = None
         self.month: Optional[Tuple[int, int]] = None
         self.directions: Dict[tuple, Set[str]] = {}
@@ -171,18 +173,23 @@ class ClickAdapter:
         """
         before = await self._latest_id()
         await self.sleep(self.step_delay)
-        await self.port.send(self.profile.balance_command)
-        message = await self._wait(lambda m: m.id > before and is_balance_reply(m.text))
+        sent_id = await self.port.send(self.profile.balance_command)
+        # The most recent chat item may have been outgoing and filtered out by the port.
+        # Use Telegram's actual command ID as the lower bound for this request.
+        after = max(before, sent_id or 0)
+        message = await self._wait(lambda m: m.id > after and is_balance_reply(m.text))
         if message is None:
             raise SyncError(f'Click не ответил на {self.profile.balance_command}.')
-        settled = message
+        settled_text = message.text
         for _attempt in range(3):
             await self.sleep(1.0)
             again = next((m for m in await self.port.recent() if m.id == message.id), None)
-            if again is None or again.text == settled.text:
-                break
-            settled = again
-        return parse_balance_reply(settled.text), settled.id
+            if again is None:
+                raise SyncError('Ответ Click исчез. Повторите проверку баланса.')
+            if again.text == settled_text:
+                return parse_balance_reply(settled_text), message.id
+            settled_text = again.text
+        raise SyncError('Click ещё обновляет остаток. Повторите проверку баланса.')
 
     # --- Reports ---------------------------------------------------------------------------
 
@@ -274,6 +281,8 @@ class ClickAdapter:
             return None     # Click keeps no older months
         await self._press(months, label)
         first_day = date(month[0], month[1], 1)
+        if self.on_month:
+            await self.on_month(first_day)
 
         def is_the_file(m: BotMessage) -> bool:
             return m.id > months.id and m.has_file and (parse_period(m.text) or (None,))[0] == first_day

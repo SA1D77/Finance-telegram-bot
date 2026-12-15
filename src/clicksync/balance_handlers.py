@@ -4,6 +4,8 @@ Nothing is recorded without a confirmation; the confirmation carries a one-time 
 (or a click after a restart) never records twice.
 """
 import secrets
+from html import escape
+from uuid import UUID
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Optional
@@ -22,7 +24,8 @@ from telegram import buttons
 from telegram.validation import checked_amount, normalize_expression
 from timeutils import utc_now
 from . import balance_queries, queries, settings
-from .balance_texts import balances_text, card_name, confirm_text, interval_text, money, span
+from .balance_texts import balances_text, card_name, confirm_text, gap_text, interval_text, money, span
+from .ui import edit_text
 
 router = Router(name='clicksync_balance')
 router.message.filter(F.from_user.id == OWNER_ID)
@@ -68,7 +71,7 @@ def parse_custom_amount(text: Optional[str]) -> Optional[Decimal]:
         value = Decimal(raw)
     except InvalidOperation:
         return None
-    return value if value.is_finite() and value > 0 else None
+    return value if value.is_finite() and checked_amount(value) == value else None
 
 
 def kinds_for(remaining: Decimal) -> list:
@@ -86,7 +89,7 @@ def direction_of(kind: str, remaining: Decimal) -> str:
 
 # --- Overview ------------------------------------------------------------------------------------------
 
-async def overview():
+async def overview(page=0):
     now = utc_now()
     observed_at, snapshots = await balance_queries.latest_balances(OWNER_ID)
     asked = await balance_queries.open_intervals(OWNER_ID, now)
@@ -94,7 +97,7 @@ async def overview():
     state = await queries.get_state(OWNER_ID)
     lines = [balances_text(observed_at, snapshots, _local)]
     if state is not None and state.last_balance_error:
-        lines.append(f'⚠️ Последняя проверка не удалась: {state.last_balance_error}')
+        lines.append(f'⚠️ Последняя проверка не удалась: {escape(state.last_balance_error)}')
     if state is not None and state.balance_requested:
         lines.append('🔄 Проверка запрошена, ждёт помощника.')
     if not settings.BALANCE_ENABLED:
@@ -102,23 +105,37 @@ async def overview():
     lines.append('')
     lines.append(f'Вопросов: {len(asked)}' + (f', других открытых промежутков: {len(others)}' if others else ''))
     rows = []
-    for interval in (asked + others)[:12]:
-        sign = '+' if (interval.remaining or 0) > 0 else '−'
-        mark = '❓' if interval in asked else ('⚠️' if interval.status == 'uncertain' else '🕓')
-        label = f'{mark} {card_name(interval.last4, interval.card)} {_local(interval.end_at):%d.%m}'
-        if interval.remaining:
-            label += f' {sign}{money(abs(interval.remaining), interval.currency)}'
+    size = 8
+    entries = asked + others
+    last = max(0, (len(entries) - 1) // size)
+    page = min(page, last)
+    for index, interval in enumerate(entries[page * size:(page + 1) * size], start=page * size):
+        mark = '⚠️' if interval.status == 'uncertain' else ('❓' if index < len(asked) else '🕓')
+        label = f'{mark} {card_name(interval.last4, interval.card)} · {_local(interval.end_at):%d.%m %H:%M}'
+        if interval.status == 'unexplained' and interval.remaining:
+            label += ' · ' + gap_text(interval)
         rows.append([_button(label[:60], f'cb:v:{interval.id}')])
+    if last:
+        lines.append(f'Страница {page + 1} из {last + 1}')
+        nav = []
+        if page:
+            nav.append(_button('◀️ Назад', f'cb:list:{page - 1}'))
+        if page < last:
+            nav.append(_button('Дальше ▶️', f'cb:list:{page + 1}'))
+        rows.append(nav)
+    rows.append([_button('📌 Сверить карту с учётом', 'ca:home')])
     rows.append([_button('💳 Проверить баланс', 'cb:now')])
     rows.append([_button('⬅️ К синхронизации', 'cs:home')])
     return '\n'.join(lines), _markup(*rows)
 
 
-@router.callback_query(F.data == 'cb:list')
+@router.callback_query(F.data.regexp(r'^cb:list(?::[0-9]{1,6})?$'))
 async def balances(callback_query: types.CallbackQuery, state: FSMContext):
     await state.set_state(None)
-    text, markup = await overview()
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await state.update_data(balance=None)
+    parts = callback_query.data.split(':')
+    text, markup = await overview(int(parts[2]) if len(parts) == 3 else 0)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
 
 
@@ -127,7 +144,7 @@ async def check_now(callback_query: types.CallbackQuery):
     await balance_queries.request_balance(OWNER_ID)
     await callback_query.answer('Запрос отправлен помощнику: он проверит баланс в Click и пришлёт результат.', show_alert=True)
     text, markup = await overview()
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
 
 
 # --- One interval ------------------------------------------------------------------------------------
@@ -141,7 +158,11 @@ async def _interval_view(interval_id: int, note: Optional[str] = None):
     if note:
         text = note + '\n\n' + text
     rows = []
-    if interval.status in ('unexplained', 'uncertain') and interval.remaining:
+    if interval.status == 'unexplained' and interval.remaining and interval.currency == current_currency():
+        rows.append([_button('🔗 Уже есть в истории', f'cb:have:{interval.id}')])
+    if interval.status == 'uncertain':
+        rows.append([_button('🧾 Разобрать платежи', 'cs:q'), _button('🔄 Проверить', 'cb:now')])
+    if interval.status == 'unexplained' and interval.remaining:
         kinds = kinds_for(interval.remaining)
         rows += [[_button(label, f'cb:k:{interval.id}:{SHORT[kind]}') for kind, label in kinds[i:i + 2]]
                  for i in range(0, len(kinds), 2)]
@@ -154,13 +175,69 @@ async def _interval_view(interval_id: int, note: Optional[str] = None):
 @router.callback_query(F.data.startswith('cb:v:'))
 async def view(callback_query: types.CallbackQuery, state: FSMContext):
     await state.set_state(None)
+    await state.update_data(balance=None)
     ids = _ids(callback_query.data, 1)
     if ids is None:
         await callback_query.answer()
         return
     text, markup = await _interval_view(ids[0])
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
+
+
+@router.callback_query(F.data.regexp(r'^cb:have:[0-9]{1,10}$'))
+async def existing_menu(callback: types.CallbackQuery):
+    interval_id = int(callback.data.split(':')[-1])
+    interval = await balance_queries.get_interval(OWNER_ID, interval_id)
+    entries = await balance_queries.existing_entries(interval)
+    rows = [[_button(f"{_local(op.created_at):%d.%m %H:%M} · {money(op.quantity, interval.currency)} · {op.comment or 'без комментария'}"[:60],
+                     f'cb:entry:{interval_id}:{op.id.hex}')] for op in entries]
+    text = ('Выберите уже записанную операцию. Совпадают направление, период и один из вариантов суммы.'
+            if rows else 'В этом промежутке нет свободных записей на всю оставшуюся сумму.')
+    rows.append([_button('⬅️ К вопросу', f'cb:v:{interval_id}')])
+    await callback.answer()
+    await edit_text(callback.message, text=text, reply_markup=_markup(*rows))
+
+
+@router.callback_query(F.data.regexp(r'^cb:entry:[0-9]{1,10}:[a-f0-9]{32}$'))
+async def existing_preview(callback: types.CallbackQuery):
+    _, _, value, operation = callback.data.split(':')
+    interval = await balance_queries.get_interval(OWNER_ID, int(value))
+    entries = await balance_queries.existing_entries(interval, UUID(operation))
+    if not entries:
+        await callback.answer('Данные изменились. Откройте вопрос заново.', show_alert=True)
+        return
+    entry = entries[0]
+    token = balance_queries.entry_token(interval, entry)
+    direction = 'Поступление' if entry.operation_type == OperationType.income else 'Списание'
+    text = (f'Связать с картой {card_name(interval.last4)}?\n{direction} · {money(entry.quantity, interval.currency)}'
+            f'\n{_local(entry.created_at):%d.%m.%Y %H:%M} · {escape(entry.comment or "без комментария")}'
+            '\n\nБот использует эту запись без повторного начисления или списания.')
+    await callback.answer()
+    await edit_text(callback.message, text=text, reply_markup=_markup(
+        [_button('✅ Связать запись', f'cb:b:{interval.id}:{operation}:{token}')],
+        [_button('Отмена', f'cb:v:{interval.id}')]))
+
+
+@router.callback_query(F.data.regexp(r'^cb:b:[0-9]{1,10}:[a-f0-9]{32}:[a-f0-9]{14}$'))
+async def existing_confirm(callback: types.CallbackQuery):
+    _, _, value, operation, token = callback.data.split(':')
+    interval = await balance_queries.get_interval(OWNER_ID, int(value))
+    if interval is None or not interval.remaining:
+        await callback.answer('Вопрос уже закрыт.', show_alert=True)
+        return
+    entries = await balance_queries.existing_entries(interval, UUID(operation))
+    if not entries:
+        await callback.answer('Запись изменилась. Откройте вопрос заново.', show_alert=True)
+        return
+    incoming = interval.remaining > 0
+    result = await balance_queries.explain(OWNER_ID, interval.id, token, 'income' if incoming else 'expense',
+                                           'in' if incoming else 'out', entries[0].quantity, existing_id=UUID(operation))
+    note = ('✅ Связано с записью из истории.' if result == 'ok' else
+            'Данные изменились. Проверьте промежуток заново.')
+    text, markup = await _interval_view(interval.id, note)
+    await callback.answer()
+    await edit_text(callback.message, text=text, reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith('cb:u:') | F.data.startswith('cb:s:'))
@@ -176,7 +253,7 @@ async def set_aside(callback_query: types.CallbackQuery):
         done = await balance_queries.snooze(OWNER_ID, ids[0], utc_now() + SNOOZE)
         note = '⏰ Напомню завтра.'
     text, markup = await _interval_view(ids[0], note if done else 'ℹ️ Этот промежуток уже закрыт.')
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
 
 
@@ -187,14 +264,15 @@ async def choose_kind(callback_query: types.CallbackQuery, state: FSMContext):
     ids = _ids(callback_query.data, 1)
     interval = await balance_queries.get_interval(OWNER_ID, ids[0]) if ids else None
     kind = LONG.get(ids[1]) if ids and len(ids) > 1 else None
-    if interval is None or kind is None or not interval.remaining:
+    if (interval is None or interval.status != 'unexplained' or not interval.remaining or
+            kind not in dict(kinds_for(interval.remaining))):
         await callback_query.answer('Этот промежуток уже закрыт.', show_alert=True)
         return
     if kind in RECORDED:
         categories = await _show_all_categories(OWNER_ID, kind_of(RECORDED[kind]))
         rows = buttons.category_grid(categories, f'cb:c:{interval.id}:{SHORT[kind]}:')
         rows.append([_button('⬅️ Назад', f'cb:v:{interval.id}')])
-        await callback_query.message.edit_text(text='Выберите категорию:', reply_markup=_markup(*rows))
+        await edit_text(callback_query.message, text='Выберите категорию:', reply_markup=_markup(*rows))
     else:
         await _ask_amount(callback_query.message, state, interval, kind, None, None)
     await callback_query.answer()
@@ -209,7 +287,8 @@ async def choose_category(callback_query: types.CallbackQuery, state: FSMContext
     interval = await balance_queries.get_interval(OWNER_ID, int(parts[2]))
     kind = LONG[parts[3]]
     category = await _get_category(category_id=int(parts[4]), user_id=OWNER_ID)
-    if interval is None or not interval.remaining or category is None or kind not in RECORDED:
+    if (interval is None or interval.status != 'unexplained' or not interval.remaining or category is None or
+            kind not in RECORDED or kind not in dict(kinds_for(interval.remaining))):
         await callback_query.answer('Не получилось: промежуток закрыт или категории нет.', show_alert=True)
         return
     await _ask_amount(callback_query.message, state, interval, kind, category.id, category.name)
@@ -219,9 +298,21 @@ async def choose_category(callback_query: types.CallbackQuery, state: FSMContext
 async def _ask_amount(message: types.Message, state: FSMContext, interval, kind: str, category_id, category_name):
     await state.set_state(BalanceState.amount)
     await state.update_data(balance={'interval': interval.id, 'kind': kind, 'category': category_id,
-                                     'category_name': category_name})
+                                     'category_name': category_name, 'version': balance_queries.version(interval)})
+    if getattr(interval, 'gap_options', None):
+        choices = sorted(abs(v) for v in interval.gap_options)
+        rows = []
+        if len(choices) <= 6:
+            rows = [[_button(money(v, interval.currency), f'cb:opt:{interval.id}:{i}')] for i, v in enumerate(choices)]
+        rows.append([_button('⬅️ Назад', f'cb:v:{interval.id}')])
+        action = ('Выберите подтверждённую сумму или введите её сообщением.' if len(choices) <= 6 else
+                  'Введите сумму из выписки. Бот проверит её по вариантам Click.')
+        text = f'{gap_text(interval)}. {action} Часть суммы можно указать до {money(choices[0], interval.currency)}.'
+        await edit_text(message, text=text, reply_markup=_markup(*rows))
+        return
     whole = money(abs(interval.remaining), interval.currency)
-    await message.edit_text(
+    await edit_text(
+        message,
         text=f'Какая сумма? Не объяснено {whole}. Можно всю сумму или часть: остальное останется вопросом.\n'
              'Чтобы указать часть, напишите сумму сообщением.',
         reply_markup=_markup([_button(f'Вся сумма: {whole}', f'cb:a:{interval.id}')],
@@ -231,7 +322,8 @@ async def _ask_amount(message: types.Message, state: FSMContext, interval, kind:
 async def _confirm(state: FSMContext, interval, value: Decimal):
     """The confirmation screen; the token is made here and only here, once per screen."""
     data = (await state.get_data()).get('balance') or {}
-    if data.get('interval') != interval.id:
+    if (data.get('interval') != interval.id or data.get('version') != balance_queries.version(interval) or
+            not balance_queries.can_explain(interval, value)):
         return None
     direction = direction_of(data['kind'], interval.remaining)
     token = secrets.token_hex(8)
@@ -241,15 +333,28 @@ async def _confirm(state: FSMContext, interval, value: Decimal):
     return text, _markup([_button('✅ Подтвердить', f'cb:ok:{token}'), _button('Отмена', f'cb:v:{interval.id}')])
 
 
+@router.callback_query(F.data.regexp(r'^cb:opt:[0-9]{1,10}:[0-5]$'))
+async def variant_amount(callback: types.CallbackQuery, state: FSMContext):
+    _, _, interval_id, index = callback.data.split(':')
+    interval = await balance_queries.get_interval(OWNER_ID, int(interval_id))
+    choices = sorted(abs(v) for v in getattr(interval, 'gap_options', None) or [])
+    shown = await _confirm(state, interval, choices[int(index)]) if int(index) < len(choices) <= 6 else None
+    if not shown:
+        await callback.answer('Варианты изменились. Откройте вопрос заново.', show_alert=True)
+        return
+    await edit_text(callback.message, text=shown[0], reply_markup=shown[1])
+    await callback.answer()
+
+
 @router.callback_query(F.data.startswith('cb:a:'))
 async def whole_amount(callback_query: types.CallbackQuery, state: FSMContext):
     ids = _ids(callback_query.data, 1)
     interval = await balance_queries.get_interval(OWNER_ID, ids[0]) if ids else None
-    shown = await _confirm(state, interval, abs(interval.remaining)) if interval is not None and interval.remaining else None
+    shown = await _confirm(state, interval, abs(interval.remaining)) if interval is not None and interval.remaining and not getattr(interval, 'gap_options', None) else None
     if shown is None:
         await callback_query.answer('Начните заново: откройте промежуток ещё раз.', show_alert=True)
         return
-    await callback_query.message.edit_text(text=shown[0], reply_markup=shown[1])
+    await edit_text(callback_query.message, text=shown[0], reply_markup=shown[1])
     await callback_query.answer()
 
 
@@ -262,11 +367,19 @@ async def custom_amount(message: types.Message, state: FSMContext):
         await state.set_state(None)
         await message.answer('Этот промежуток уже закрыт.')
         return
-    if value is None or value > abs(interval.remaining):
+    if data.get('version') != balance_queries.version(interval):
+        await state.clear()
+        await message.answer('Данные изменились. Откройте проверку заново в /balance.')
+        return
+    if getattr(interval, 'gap_options', None) and (value is None or not balance_queries.can_explain(interval, value)):
+        await message.answer('Эта сумма не подходит. Выберите проверенный вариант или укажите меньшую часть.')
+        return
+    if value is None or not balance_queries.can_explain(interval, value):
         await message.answer(f'Нужна сумма больше нуля и не больше {money(abs(interval.remaining), interval.currency)}.')
         return
     shown = await _confirm(state, interval, value)
-    await message.answer(text=shown[0], reply_markup=shown[1])
+    if shown:
+        await message.answer(text=shown[0], reply_markup=shown[1])
 
 
 async def _operation(interval, kind: str, value: Decimal) -> Optional[dict]:
@@ -275,7 +388,9 @@ async def _operation(interval, kind: str, value: Decimal) -> Optional[dict]:
     end = _local(interval.end_at)
     original_amount = original_currency = rate = None
     quantity = checked_amount(value)
-    if interval.currency and base and interval.currency != base and currencies_active():
+    if interval.currency and base and interval.currency != base:
+        if not currencies_active():
+            return None
         try:
             rate = await get_rate(interval.currency, base, end.date(), datetime.now(settings.zone()).date())
         except RateUnavailable:
@@ -299,8 +414,9 @@ async def confirm(callback_query: types.CallbackQuery, state: FSMContext):
         await callback_query.answer('Уже обработано или устарело. Откройте промежуток заново.', show_alert=True)
         return
     interval = await balance_queries.get_interval(OWNER_ID, data['interval'])
-    if interval is None:
-        await callback_query.answer('Этот промежуток не найден.', show_alert=True)
+    if interval is None or data.get('version') != balance_queries.version(interval):
+        await state.clear()
+        await callback_query.answer('Сверка изменилась. Ничего не записано. Откройте вопрос заново.', show_alert=True)
         return
     kind, value = data['kind'], Decimal(data['amount'])
     operation = None
@@ -310,17 +426,17 @@ async def confirm(callback_query: types.CallbackQuery, state: FSMContext):
             await callback_query.answer('Не удалось получить курс или сумма вне диапазона. Попробуйте позже.', show_alert=True)
             return
     result = await balance_queries.explain(OWNER_ID, interval.id, token, kind, data['direction'], value,
-                                           data.get('category'), operation)
+                                           data.get('category'), operation, expected_version=data['version'])
     await state.set_state(None)
     await state.update_data(balance=None)
     note = {'ok': '✅ Записано.' if operation else '✅ Отмечено.',
             'duplicate': 'ℹ️ Это уже было записано, повторно не записываю.',
             'too_much': '⚠️ Сумма больше, чем осталось объяснить. Ничего не записано.',
-            'stale': 'ℹ️ Этот промежуток уже закрыт. Ничего не записано.'}[result]
+            'stale': 'ℹ️ Данные изменились. Ничего не записано. Проверьте вопрос заново.'}[result]
     if result == 'ok' and operation and RECORDED[kind] == OperationType.expenditure:
         await schedule_budget_check(OWNER_ID)
     text, markup = await _interval_view(interval.id, note)
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
 
 

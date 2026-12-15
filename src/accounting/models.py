@@ -1,5 +1,5 @@
 from sqlalchemy import (
-    BigInteger, Boolean, Column, Enum, ForeignKey, Integer, Numeric, String, TIMESTAMP, UniqueConstraint
+    BigInteger, Boolean, Column, Date, Enum, ForeignKey, Index, Integer, Numeric, String, TIMESTAMP, UniqueConstraint
 )
 from sqlalchemy.dialects.postgresql import UUID
 
@@ -34,6 +34,8 @@ class Categories(Base):
 
 class Accounting(Base):
     __tablename__ = 'accounting'
+    __table_args__ = (Index('ix_accounting_owner_time', 'user_id', 'created_at'),
+                      UniqueConstraint('user_id', 'payday_for', name='uq_accounting_owner_payday'))
 
     id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id = Column(BigInteger, ForeignKey(User.id), nullable=False, index=True)
@@ -45,4 +47,6 @@ class Accounting(Base):
     # Set when entered in another currency: quantity is then the converted amount in BASE_CURRENCY.
     original_amount = Column(MONEY, nullable=True)
     original_currency = Column(String(3), nullable=True)
+    payday_for = Column(Date, nullable=True)  # scheduled payday this existing income was confirmed for
+    card_last4 = Column(String(4), nullable=True)  # never store the full number from a forwarded payment
     rate = Column(Numeric(20, 10), nullable=True)

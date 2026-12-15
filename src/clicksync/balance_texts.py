@@ -43,8 +43,26 @@ def span(start: datetime, end: datetime) -> str:
     return f'с {start:%d.%m.%Y %H:%M} до {end:%d.%m.%Y %H:%M}'
 
 
+def gap_text(interval):
+    """Use a range only when the source really allows multiple amounts."""
+    choices = getattr(interval, 'gap_options', None)
+    if choices:
+        low, high = choices[0], choices[-1]
+        if low <= 0 <= high:
+            return 'Нужно проверить движения в Click'
+        small, large = sorted((abs(low), abs(high)))
+        label = 'Меньше' if low < 0 else 'Больше'
+        return f'{label} на {number(small)}–{money(large, interval.currency)}'
+    if interval.status == 'uncertain':
+        return 'Нужна проверка в Click'
+    sign = '+' if interval.remaining > 0 else '−'
+    return f'{sign}{money(abs(interval.remaining), interval.currency)}'
+
+
 def question(interval: Any, local: Callable[[datetime], datetime]) -> str:
     """The question to the owner about the unexplained part, in neutral words."""
+    if getattr(interval, 'gap_options', None):
+        return 'Какую сумму вы можете подтвердить? Если она неизвестна, отложите проверку.'
     remaining = interval.remaining or Decimal(0)
     who = card_name(interval.last4, interval.card)
     when = span(local(interval.start_at), local(interval.end_at))
@@ -60,7 +78,10 @@ def interval_text(interval: Any, local: Callable[[datetime], datetime], explanat
     lines = [f'💳 <b>Карта {card_name(interval.last4, interval.card)}</b> · {STATUS.get(interval.status, interval.status)}',
              f'Промежуток: {span(local(interval.start_at), local(interval.end_at))}',
              f'Баланс в начале: {money(interval.opening, interval.currency)}']
-    if interval.expected is not None:
+    variants = getattr(interval, 'gap_options', None)
+    if variants:
+        lines.append('По данным Click возможны разные суммы.')
+    elif interval.expected is not None:
         if interval.incoming:
             lines.append(f'Поступления по отчёту: +{money(interval.incoming, interval.currency)}')
         if interval.outgoing:
@@ -72,12 +93,15 @@ def interval_text(interval: Any, local: Callable[[datetime], datetime], explanat
     explanations = list(explanations)
     if explanations:
         lines.append('Ваши объяснения:')
-        for e in explanations:
+        if len(explanations) > 8:
+            lines.append(f'Показано последних 8 из {len(explanations)}.')
+        for e in explanations[-8:]:
             sign = '+' if e.direction == 'in' else '−'
             lines.append(f'• {KINDS.get(e.kind, e.kind)}: {sign}{money(e.amount, e.currency)}')
-    if interval.remaining:
-        lines.append(f'Не объяснено: <b>{"+" if interval.remaining > 0 else "−"}'
-                     f'{money(abs(interval.remaining), interval.currency)}</b>')
+    if variants:
+        lines.append(f'<b>{gap_text(interval)}</b>')
+    elif interval.remaining and interval.status == 'unexplained':
+        lines.append(f'Не объяснено: <b>{gap_text(interval)}</b>')
     if interval.reason:
         lines.append(('⚠️ ' if interval.status == 'uncertain' else 'ℹ️ ') + escape(interval.reason))
     if interval.unresolved:
@@ -92,14 +116,18 @@ def review_text(asked: List[Any], others: List[Any], local: Callable[[datetime],
     """The daily review: what needs an answer, grouped by card, and what cannot be judged yet."""
     lines = ['⚖️ <b>Сверка балансов карт</b>']
     by_card: Dict[str, List[Any]] = {}
-    for interval in asked:
+    for interval in asked[:8]:
         by_card.setdefault(card_name(interval.last4, interval.card), []).append(interval)
     for name, items in by_card.items():
         lines.append('')
         lines.append(f'💳 {name}:')
         for i in items:
-            sign = '+' if i.remaining > 0 else '−'
-            lines.append(f'• {span(local(i.start_at), local(i.end_at))}: не объяснено {sign}{money(abs(i.remaining), i.currency)}')
+            note = gap_text(i)
+            if i.status == 'uncertain':
+                note = '⚠️ ' + note
+            lines.append(f'• {span(local(i.start_at), local(i.end_at))} · {note}')
+    if len(asked) > 8:
+        lines.append(f'Ещё вопросов · {len(asked) - 8}. Откройте «Все проверки».')
     if others:
         uncertain = sum(1 for i in others if i.status == 'uncertain')
         waiting = sum(1 for i in others if i.status == 'waiting')

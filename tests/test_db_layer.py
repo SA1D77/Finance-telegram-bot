@@ -571,3 +571,46 @@ async def test_statement_duplicates_and_merchant_memory(db):
     assert await queries.category_for_merchant(OWNER, 'OOO ATTO TOLOV', 'income') is None
     assert await queries.category_for_merchant(OWNER, 'KORZINKA', 'expense') is None   # someone else's history
     assert await queries.category_for_merchant(OWNER, None, 'expense') is None
+
+
+async def test_analytics_drilldown_owner_order_and_totals(db, harness, monkeypatch):
+    from datetime import datetime
+    from analytics import handlers, service as analytics
+    from conftest import make_callback, make_message
+    from timeutils import LOCAL_TZ, month_range
+
+    monkeypatch.setattr(handlers, 'local_now', lambda: datetime(2026, 12, 14, 13, tzinfo=LOCAL_TZ))
+    cats = {}
+    for uid in (OWNER, OTHER):
+        await user.ensure_user(uid, None)
+        await accounting._add_new_category('магазин & дом', uid)
+        cats[uid] = (await accounting._show_all_categories(uid))[0].id
+
+    async def buy(uid, amount, day, note):
+        await accounting._add_operation(uid, cats[uid], Decimal(amount), accounting.OperationType.expenditure,
+                                        note, datetime(2026, 12, day, 12))
+
+    for n in range(1, 13):
+        await buy(OWNER, 500 if n < 3 else n, n, f'товар <{n}>')
+    await buy(OWNER, 9999, 20, 'позже')
+    await buy(OTHER, 90000, 12, 'другой владелец')
+    await accounting._add_operation(OWNER, cats[OWNER], Decimal(7000), accounting.OperationType.income,
+                                    'возврат', datetime(2026, 12, 1, 12))
+    start, end = month_range(2026, 12)
+    grouped = await analytics.category_totals(OWNER, start, end)
+    assert len(grouped) == 1 and grouped[0].entries == 13
+    assert (await analytics.category_totals(OWNER, start, end, income=True))[0].amount == 7000
+    assert not await analytics.operation_page(OWNER, start, end, income=False, recent=False,
+                                              category_id=cats[OTHER], offset=0, size=5)
+    await harness.feed(make_message('/stats'))
+    assert '1 075' in harness.session.requests[-1].text and 'Магазин &amp; дом' in harness.session.requests[-1].text
+    await harness.feed(make_callback('a:cats:2026-12:0'))
+    assert 'операций 12' in harness.session.requests[-2].text
+    await harness.feed(make_callback(f'a:largest:2026-12:0:{cats[OWNER]}:0'))
+    text = harness.session.requests[-2].text
+    assert text.index('товар &lt;2&gt;') < text.index('товар &lt;1&gt;') and 'возврат' not in text
+    for page in (0, 1, 2):
+        await harness.feed(make_callback(f'a:recent:2026-12:{page}:{cats[OWNER]}:0'))
+        text = harness.session.requests[-2].text
+        assert f'товар &lt;{12 - page * 5}&gt;' in text and 'операций 12' in text
+        assert 'другой владелец' not in text and 'позже' not in text

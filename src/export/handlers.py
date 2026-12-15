@@ -9,7 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile
 
-from config import FEATURE_BACKUP
+from config import FEATURE_BACKUP, OWNER_ID
 from history.periods import parse_date_range, period_range
 from i18n import _, i18n
 from middleware.accounting import _get_accounts_between
@@ -102,11 +102,11 @@ async def format_chosen(callback_query: types.CallbackQuery, state: FSMContext):
 @router.message(Command('backup'), StateFilter(None))
 async def backup_command(message: types.Message, is_owner: bool = False):
     # The copy holds every user's data, so only the owner can ask for it.
-    if not FEATURE_BACKUP or not is_owner:
+    if not FEATURE_BACKUP or not is_owner or message.chat.type != 'private' or message.chat.id != OWNER_ID:
         await message.answer(text=_('Эта команда доступна только владельцу бота.'))
         return
     from backup.tasks import queue_backup
-    if await queue_backup(message.chat.id):
+    if await queue_backup(OWNER_ID):
         await message.answer(text=_('Готовлю резервную копию, пришлю файл через минуту.'))
     else:
         await message.answer(text=_('Не удалось поставить задачу: проверьте, что контейнер celery запущен.'))

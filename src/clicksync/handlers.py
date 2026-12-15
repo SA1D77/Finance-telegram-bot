@@ -26,15 +26,18 @@ from money import current_currency
 from telegram import buttons
 from telegram.validation import checked_amount
 from timeutils import format_local, utc_now
-from . import balance_handlers, balance_queries, queries, settings
+from . import balance_handlers, balance_queries, batch_handlers, card_handlers, queries, settings
 from .balance_texts import money
 from .reconcile import balance_check, consolidated, totals_by_account
 from .texts import amount, discrepancy_text, tx_card, tx_line
+from .ui import edit_text
 
 router = Router(name='clicksync')
 router.message.filter(F.from_user.id == OWNER_ID)
 router.callback_query.filter(F.from_user.id == OWNER_ID)
 router.include_router(balance_handlers.router)
+router.include_router(batch_handlers.router)
+router.include_router(card_handlers.router)
 
 ALIVE = timedelta(minutes=3)
 
@@ -72,6 +75,12 @@ async def _status() -> tuple:
     alive = state.heartbeat_at is not None and utc_now() - state.heartbeat_at < ALIVE
     lines.append('🤖 Помощник: ' + ('работает' if alive else 'не запущен (см. CLICK.md)'))
     lines.append('⏯ Автосинхронизация: ' + ('на паузе' if state.paused else f'каждые {settings.INTERVAL_MINUTES} мин'))
+    if alive and getattr(state, 'last_started_at', None) and (
+            not state.last_finished_at or state.last_started_at > state.last_finished_at):
+        elapsed = max(0, int((utc_now() - state.last_started_at).total_seconds()))
+        month = getattr(state, 'loading_month', None)
+        target = f' за {month:%m.%Y}' if month else ''
+        lines.append(f'⏳ Идёт импорт{target}. Прошло {elapsed // 60} мин {elapsed % 60} с.')
     if state.sync_requested:
         lines.append('🔄 Запрошена синхронизация, ждёт помощника')
     if state.last_ok_at:
@@ -103,7 +112,9 @@ async def _status() -> tuple:
         [_button('🔄 Синхронизировать сейчас', 'cs:now'), _button('📅 Дата начала', 'cs:start')],
         [_button('▶️ Продолжить' if state.paused else '⏸ Пауза', 'cs:resume' if state.paused else 'cs:pause'),
          _button('⚖️ Сверка', 'cs:rec')],
+        [_button('📦 По продавцам', 'cg:list:0')] if pending >= 2 else [],
         [_button(f'❗ Вопросы ({questions})', 'cs:d'), _button('📤 Экспорт', 'cs:x')],
+        [_button('💳 Моя карта и стартовый остаток', 'ca:home')],
         [_button('💳 Проверить баланс', 'cb:now'), _button(f'⚖️ Баланс карт ({asked})' if asked else '⚖️ Баланс карт', 'cb:list')],
     ]
     return '\n'.join(lines), _markup(*[row for row in rows if row])
@@ -119,7 +130,7 @@ async def click_command(message: types.Message):
 async def home(callback_query: types.CallbackQuery, state: FSMContext):
     await state.set_state(None)
     text, markup = await _status()
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
     await callback_query.answer()
 
 
@@ -132,7 +143,7 @@ async def sync_now(callback_query: types.CallbackQuery):
     await queries.request_sync(OWNER_ID)
     await callback_query.answer('Запрос отправлен помощнику. Пришлю сообщение, когда появятся новые платежи.', show_alert=True)
     text, markup = await _status()
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
 
 
 @router.callback_query(F.data.in_({'cs:pause', 'cs:resume'}))
@@ -141,7 +152,7 @@ async def pause(callback_query: types.CallbackQuery):
     await queries.set_paused(OWNER_ID, paused)
     await callback_query.answer('Автосинхронизация на паузе' if paused else 'Автосинхронизация включена')
     text, markup = await _status()
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
 
 
 # --- Start date -----------------------------------------------------------------------------
@@ -232,7 +243,7 @@ async def _show_next(callback_query: types.CallbackQuery, note: Optional[str] = 
         text, markup = await _card(tx)
         if note:
             text = note + '\n\n' + text
-    await callback_query.message.edit_text(text=text, reply_markup=markup)
+    await edit_text(callback_query.message, text=text, reply_markup=markup)
 
 
 @router.callback_query(F.data == 'cs:q')
@@ -244,7 +255,9 @@ async def queue(callback_query: types.CallbackQuery):
 async def _amounts(tx):
     """(quantity in the user's currency, original amount, original currency, rate) or None without a rate."""
     base = current_currency()
-    if tx.currency and base and tx.currency != base and currencies_active():
+    if tx.currency and base and tx.currency != base:
+        if not currencies_active():
+            return None
         try:
             today = datetime.now(settings.zone()).date()
             day = tx.occurred_at.date() if tx.occurred_at else today
@@ -258,10 +271,12 @@ async def _amounts(tx):
     return quantity, (None if exact else tx.amount), (None if exact else tx.currency), None
 
 
+@router.callback_query(F.data.regexp(r'^cs:add:[0-9]{1,10}:[0-9]{1,10}:[a-f0-9]{16}$'))
 @router.callback_query(F.data.startswith('cs:c:'))
 async def classify(callback_query: types.CallbackQuery):
     parts = callback_query.data.split(':')
-    if len(parts) != 4 or not parts[2].isdigit() or not parts[3].isdigit():
+    separate = parts[1] == 'add'
+    if len(parts) != (5 if separate else 4) or not parts[2].isdigit() or not parts[3].isdigit():
         await callback_query.answer()
         return
     tx = await queries.get_transaction(OWNER_ID, int(parts[2]))
@@ -280,16 +295,27 @@ async def classify(callback_query: types.CallbackQuery):
     quantity, original_amount, original_currency, rate = amounts
     created_at = settings.to_utc(tx.occurred_at) if tx.occurred_at else utc_now()
     result = await queries.deliver(OWNER_ID, tx.id, category.id, quantity, _operation_type(tx), tx.description,
-                                   created_at, original_amount, original_currency, rate)
+                                   created_at, original_amount, original_currency, rate,
+                                   **({'separate': parts[4]} if separate else {}))
+    if result.startswith('duplicate:'):
+        token = result.split(':')[1]
+        text = (f'⚠️ В учёте уже есть похожая операция.\n{tx_line(tx)}\n\n'
+                'Если это одна покупка, свяжите её с записью. Добавляйте отдельно только вторую операцию.')
+        markup = _markup([_button('🔗 Уже записано', f'cs:l:{tx.id}')],
+                         [_button('Это другая операция', f'cs:add:{tx.id}:{category.id}:{token}')],
+                         [_button('⬅️ К платежу', 'cs:q')])
+        await callback_query.answer()
+        await edit_text(callback_query.message, text=text, reply_markup=markup)
+        return
     if result == 'conflict':
         # The operation with this payment's own id exists: it was written before, only the mark was lost.
         recovered = await queries.link(OWNER_ID, tx.id, queries.delivery_id(OWNER_ID, tx.id), reason='recovered_delivery')
         note = ('ℹ️ Этот платёж уже был записан раньше, повторно не записываю.' if recovered
                 else '⚠️ Не удалось подтвердить запись. Ничего не изменено, проверьте /history.')
     elif result == 'stale':
-        note = 'ℹ️ Этот платёж уже разобран.'
+        note = 'ℹ️ Платёж или список совпадений изменился. Проверьте очередь.'
     else:
-        note = f'✅ Записано: {tx_line(tx)} → {category.name.capitalize()}'
+        note = f'✅ Записано: {tx_line(tx)} → {escape(category.name.capitalize())}'
         if tx.direction == 'out':
             await schedule_budget_check(OWNER_ID)
     await _show_next(callback_query, note)
@@ -323,13 +349,13 @@ async def link_menu(callback_query: types.CallbackQuery):
         await callback_query.answer()
         return
     around = settings.to_utc(tx.occurred_at) if tx.occurred_at else None
-    found = await queries.candidates(OWNER_ID, tx.amount, tx.currency, current_currency(), around)
-    rows = [[_button(f'{format_local(op.created_at)} · {op.comment or "без комментария"}'[:60], f'cs:lk:{tx.id}:{op.id.hex}')]
+    found = await queries.candidates(OWNER_ID, tx.amount, tx.currency, current_currency(), around, direction=tx.direction, card=tx.account)
+    rows = [[_button(f'{"➕" if op.operation_type == OperationType.income else "➖"} {format_local(op.created_at)} · {op.comment or "без комментария"}'[:60], f'cs:lk:{tx.id}:{op.id.hex}')]
             for op in found]
     rows.append([_button('⬅️ Назад', 'cs:q')])
     text = tx_card(tx) + '\n\n' + ('С какой записью в учёте это тот же платёж?' if found else
                                    'В учёте нет свободных записей с такой суммой рядом по времени (±3 дня).')
-    await callback_query.message.edit_text(text=text, reply_markup=_markup(*rows))
+    await edit_text(callback_query.message, text=text, reply_markup=_markup(*rows))
     await callback_query.answer()
 
 
@@ -360,7 +386,7 @@ async def discrepancies(callback_query: types.CallbackQuery):
     rows = [[_button(('🕓 ' if d.status == 'unresolved' else '❗ ') + KIND.get(d.kind, d.kind)[:50], f'cs:dv:{d.id}')] for d in items]
     rows.append([_button('⬅️ Назад', 'cs:home')])
     text = 'Открытые вопросы (🕓 — оставлены нерешёнными):' if items else 'Открытых вопросов нет.'
-    await callback_query.message.edit_text(text=text, reply_markup=_markup(*rows))
+    await edit_text(callback_query.message, text=text, reply_markup=_markup(*rows))
     await callback_query.answer()
 
 
@@ -381,7 +407,7 @@ async def discrepancy_view(callback_query: types.CallbackQuery):
     if d.status == 'open' or d.status == 'unresolved':
         rows.append([_button('✅ Решено', f'cs:dr:{d.id}'), _button('🕓 Оставить нерешённым', f'cs:du:{d.id}')])
     rows.append([_button('⬅️ К вопросам', 'cs:d')])
-    await callback_query.message.edit_text(text=discrepancy_text(d, period, transactions, tx), reply_markup=_markup(*rows))
+    await edit_text(callback_query.message, text=discrepancy_text(d, period, transactions, tx), reply_markup=_markup(*rows))
     await callback_query.answer()
 
 
@@ -422,11 +448,12 @@ async def discrepancy_link_menu(callback_query: types.CallbackQuery):
         await callback_query.answer()
         return
     around = settings.to_utc(tx.occurred_at) if tx.occurred_at else None
-    found = await queries.candidates(OWNER_ID, tx.amount, tx.currency, current_currency(), around, days=7)
-    rows = [[_button(f'{format_local(op.created_at)} · {op.comment or "без комментария"}'[:60], f'cs:dk:{d.id}:{op.id.hex}')]
+    found = await queries.candidates(OWNER_ID, tx.amount, tx.currency, current_currency(), around, days=7, direction=tx.direction, card=tx.account)
+    rows = [[_button(f'{"➕" if op.operation_type == OperationType.income else "➖"} {format_local(op.created_at)} · {op.comment or "без комментария"}'[:60], f'cs:dk:{d.id}:{op.id.hex}')]
             for op in found]
     rows.append([_button('⬅️ Назад', f'cs:dv:{d.id}')])
-    await callback_query.message.edit_text(
+    await edit_text(
+        callback_query.message,
         text=tx_card(tx) + '\n\n' + ('Выберите запись в учёте:' if found else 'Свободных записей с такой суммой рядом (±7 дней) нет.'),
         reply_markup=_markup(*rows))
     await callback_query.answer()
@@ -491,7 +518,8 @@ def reconciliation_text(transactions, periods_with_balance: list, deliveries: di
 @router.callback_query(F.data == 'cs:rec')
 async def reconciliation(callback_query: types.CallbackQuery):
     raised = await queries.check_ledger(OWNER_ID, current_currency())
-    transactions = await queries.all_transactions(OWNER_ID)
+    # A payment the report no longer shows is not counted (it stays in the export, marked).
+    transactions = [tx for tx in await queries.all_transactions(OWNER_ID) if getattr(tx, 'missing_at', None) is None]
     periods = []
     if await queries.periods_with_balances(OWNER_ID):
         by_period = {}
@@ -506,12 +534,13 @@ async def reconciliation(callback_query: types.CallbackQuery):
     text = reconciliation_text(transactions, periods, await queries.delivery_counts(OWNER_ID))
     if raised:
         text += f'\n\n❗ Найдено новых расхождений с учётом: {raised}. Смотрите «Вопросы».'
-    await callback_query.message.edit_text(text=text, reply_markup=_markup([_button('⬅️ Назад', 'cs:home')]))
+    await edit_text(callback_query.message, text=text, reply_markup=_markup([_button('⬅️ Назад', 'cs:home')]))
     await callback_query.answer()
 
 
 EXPORT_HEADERS = ['Дата и время (Click)', 'Направление', 'Сумма', 'Валюта', 'Комиссия', 'Комиссия в сумме', 'Статус',
-                  'Описание', 'Карта', 'ID в Click', 'В учёте', 'Перевод между своими', 'Неоднозначный', 'Загружен (UTC)']
+                  'Описание', 'Карта', 'ID в Click', 'В учёте', 'Перевод между своими', 'Неоднозначный', 'Загружен (UTC)',
+                  'Пропал из отчёта (UTC)']
 DELIVERY = {'new': 'ждёт решения', 'delivered': 'записан', 'linked': 'связан', 'ignored': 'не записывать'}
 
 
@@ -528,6 +557,7 @@ def ledger_csv(transactions) -> bytes:
             tx.currency or '', plain(tx.fee), {True: 'да', False: 'нет', None: ''}[tx.fee_included], tx.status,
             tx.description or '', tx.account or '', tx.source_id or '', DELIVERY.get(tx.delivery, tx.delivery),
             'да' if tx.own_transfer else '', 'да' if tx.ambiguous else '', tx.first_seen_at.strftime('%Y-%m-%d %H:%M'),
+            missing.strftime('%Y-%m-%d %H:%M') if (missing := getattr(tx, 'missing_at', None)) else '',
         ])
     return buffer.getvalue().encode('utf-8-sig')
 

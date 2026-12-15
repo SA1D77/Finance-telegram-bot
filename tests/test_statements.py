@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from accounting.models import OperationType
+from i18n import i18n
 from statements import handlers as st
 from statements.parser import looks_like_statement, parse_statement
 
@@ -102,8 +103,9 @@ class FakeDB:
 
     async def add(self, **kwargs):
         self.saved.append(kwargs)
+        return True
 
-    async def imported(self, user_id, amount, created_at, merchant):
+    async def imported(self, user_id, amount, created_at, merchant, **identity):
         return (amount, created_at, merchant) in self.known
 
     async def remembered(self, user_id, merchant, kind):
@@ -115,7 +117,7 @@ def db(monkeypatch):
     fake = FakeDB()
     monkeypatch.setattr(st, '_show_all_categories', fake.show)
     monkeypatch.setattr(st, '_get_category', fake.get)
-    monkeypatch.setattr(st, '_add_operation', fake.add)
+    monkeypatch.setattr(st, 'save_payment', fake.add)
     monkeypatch.setattr(st, 'already_imported', fake.imported)
     monkeypatch.setattr(st, 'category_for_merchant', fake.remembered)
     return fake
@@ -129,23 +131,32 @@ def buttons_of(method):
     return [(b.text, b.callback_data) for row in method.reply_markup.inline_keyboard for b in row]
 
 
+def callback_for(harness, action):
+    for method in reversed(harness.session.requests):
+        if getattr(getattr(method, 'reply_markup', None), 'inline_keyboard', None):
+            [data] = {value for _, value in buttons_of(method) if value.rsplit(':', 1)[0] == action}
+            assert len(data.encode()) <= 64 and len(data.rsplit(':', 1)[-1]) == 32
+            return data
+    raise AssertionError('no statement buttons')
+
+
 async def test_import_one_by_one_with_memory_skip_and_bulk(harness, db, budget_checks):
     await harness.feed(make_message(SAMPLE))
 
     assert harness.session.texts()[-2] == 'Нашёл платежей: 5. Выберите категорию для каждого.'
     card = last(harness)
     assert 'Платёж 1 из 5' in card.text and 'LLC MADINA QANDOLAT' in card.text and '23.10.2026 21:48' in card.text
-    assert ('⏭ Пропустить', 'st:skip') in buttons_of(card)
+    assert ('⏭ Пропустить', callback_for(harness, 'st:skip')) in buttons_of(card)
 
-    await harness.feed(make_callback('st:cat:1'))           # Madina -> groceries
+    await harness.feed(make_callback(callback_for(harness, 'st:cat:1')))           # Madina -> groceries
     card = harness.session.requests[-2]
     assert 'Платёж 2 из 5' in card.text
-    assert buttons_of(card)[0] == ('✅ Транспорт (как в прошлый раз)', 'st:cat:2')
+    assert buttons_of(card)[0] == ('✅ Транспорт (как в прошлый раз)', callback_for(harness, 'st:cat:2'))
 
-    await harness.feed(make_callback('st:cat:2'))           # ATTO -> transport (remembered)
-    await harness.feed(make_callback('st:skip'))            # skip the third
-    await harness.feed(make_callback('st:bulk'))
-    await harness.feed(make_callback('st:all:3'))           # the rest -> transfers
+    await harness.feed(make_callback(callback_for(harness, 'st:cat:2')))           # ATTO -> transport (remembered)
+    await harness.feed(make_callback(callback_for(harness, 'st:skip')))            # skip the third
+    await harness.feed(make_callback(callback_for(harness, 'st:bulk')))
+    await harness.feed(make_callback(callback_for(harness, 'st:all:3')))           # the rest -> transfers
 
     assert [(s['category_id'], s['quantity'], s['comment']) for s in db.saved] == [
         (1, D('37000.00'), 'LLC MADINA QANDOLAT'), (2, D('2500.00'), 'OOO ATTO TOLOV'),
@@ -176,7 +187,7 @@ async def test_everything_already_imported(harness, db):
 
 async def test_stop_and_stale_buttons(harness, db):
     await harness.feed(make_message(SAMPLE))
-    await harness.feed(make_callback('st:stop'))
+    await harness.feed(make_callback(callback_for(harness, 'st:stop')))
 
     assert 'Записано: 0, пропущено: 5.' in harness.session.requests[-2].text
     await harness.feed(make_callback('st:cat:1'))
@@ -186,7 +197,8 @@ async def test_stop_and_stale_buttons(harness, db):
 async def test_foreign_category_rejected(harness, db):
     await harness.feed(make_message(SAMPLE))
 
-    await harness.feed(make_callback('st:cat:99'))
+    token = callback_for(harness, 'st:cat:1').rsplit(':', 1)[1]
+    await harness.feed(make_callback(f'st:cat:99:{token}'))
 
     assert last(harness).show_alert is True and db.saved == []
 
@@ -194,10 +206,27 @@ async def test_foreign_category_rejected(harness, db):
 async def test_income_payment_offers_income_categories(harness, db):
     await harness.feed(make_message("➕ 5'000'000 UZS\n🔹 SALARY LLC\n🕘 09:15 23.10.2026\n✅ Успешно"))
 
-    data = [d for _, d in buttons_of(last(harness))]
+    data = [d.rsplit(':', 1)[0] for _, d in buttons_of(last(harness))]
     assert 'st:cat:4' in data and 'st:cat:1' not in data
-    await harness.feed(make_callback('st:cat:4'))
+    await harness.feed(make_callback(callback_for(harness, 'st:cat:4')))
     assert db.saved[0]['operation_type'] == OperationType.income
+
+
+async def test_second_tap_and_stale_buttons_cannot_change_next_payment(harness, db):
+    await harness.feed(make_message(SAMPLE))
+    first = callback_for(harness, 'st:cat:1')
+    skip = callback_for(harness, 'st:skip')
+    await harness.feed(make_callback(first))
+    second = callback_for(harness, 'st:cat:2')
+    for stale in [first, skip, 'st:stop', 'st:all:1']:
+        await harness.feed(make_callback(stale))
+        assert last(harness).show_alert and len(db.saved) == 1
+    await harness.feed(make_callback(second))
+    assert [row['category_id'] for row in db.saved] == [1, 2]
+    previous = callback_for(harness, 'st:cat:1')
+    await harness.feed(make_message(SAMPLE))
+    await harness.feed(make_callback(previous))
+    assert last(harness).show_alert and len(db.saved) == 2
 
 
 async def test_apostrophe_amounts_in_quick_entry():
@@ -206,3 +235,20 @@ async def test_apostrophe_amounts_in_quick_entry():
 
     assert parse_quick_entry("200'000 кафе").amount == D('200000.00')
     assert parse_amount('1’500’000') == D('1500000.00')
+
+
+async def test_original_amount_stays_next_to_the_converted_one(monkeypatch):
+    async def nothing(*args):
+        return None
+
+    async def no_categories(*args):
+        return []
+    monkeypatch.setattr(st, 'category_for_merchant', nothing)
+    monkeypatch.setattr(st, '_show_all_categories', no_categories)
+    item = {'type': 'expenditure', 'amount': '126000', 'card': '6104', 'occurrence': 2, 'operation_id': 'ab' * 16,
+            'merchant': 'SHOP', 'created_at': '2026-12-01T10:00:00', 'original': {'amount': '10', 'currency': 'USD'}}
+    with i18n.context(), i18n.use_locale('ru'):
+        text, _markup = await st._card(USER_ID, {'items': [item], 'index': 0})
+    lines = text.splitlines()
+    assert '126\xa0000' in lines[1] and lines[1].endswith('($10)')
+    assert lines[2] == '💳 ••••6104' and lines[3].endswith('Проверьте перед записью.')

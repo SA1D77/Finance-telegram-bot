@@ -31,7 +31,8 @@ async def run_backup(chat_id: Optional[int] = None, bot=None, now=None) -> Optio
     from timeutils import local_now
     from .dump import create_backup, rotate
 
-    chat_id = chat_id or OWNER_ID
+    # Ignore the destination in older queued jobs. Only the configured owner gets a dump.
+    chat_id = OWNER_ID
     own_bot = bot is None
     bot = bot or Bot(token=TELEGRAM, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:

@@ -37,7 +37,7 @@ async def currency_menu(callback_query: types.CallbackQuery):
     from onboarding.handlers import currency_markup
     current = money.current_currency()
     text = _('💱 Основная валюта: {code}').format(code=current or '—') + '\n' + _(
-        'Новые суммы будут в выбранной валюте. Старые записи не пересчитываются.')
+        'После первой записи, бюджета, цели или регулярного платежа валюта учёта фиксируется.')
     from i18n import i18n
     await callback_query.message.edit_text(text=text, reply_markup=currency_markup(i18n.current_locale, prefix='cur:'))
     await callback_query.answer()
@@ -49,7 +49,10 @@ async def currency_chosen(callback_query: types.CallbackQuery):
     if code not in money.CURRENCIES:
         await callback_query.answer()
         return
-    await set_currency(callback_query.from_user.id, code)
+    if await set_currency(callback_query.from_user.id, code) is False:
+        await callback_query.answer(_('Валюта учёта закреплена за вашими операциями и планами. Для пересчёта откройте «Курсы».'),
+                                    show_alert=True)
+        return
     money.set_currency(code)
     await callback_query.message.edit_text(text='✅ ' + _('💱 Основная валюта: {code}').format(code=code))
     await callback_query.answer()

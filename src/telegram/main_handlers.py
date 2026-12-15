@@ -8,7 +8,8 @@ from aiogram.fsm.context import FSMContext
 
 from accounting.models import Categories
 from telegram import buttons
-from money import fmt
+from config import FEATURE_CLICK_SYNC, OWNER_ID
+from money import current_currency, fmt
 from i18n import _, __
 from telegram.states import (
     IncomeState,
@@ -62,9 +63,16 @@ async def expenditure_handler(message: types.Message, state: FSMContext):
 
 @router.message(F.text == __('📊 Баланс'), StateFilter(None))
 async def balance_show_handler(message: types.Message):
-    await message.answer(text=_('ВАШ ТЕКУЩИЙ БАЛАНС:'))
-
     user_balance = await _get_balance(message.from_user.id)
+    if FEATURE_CLICK_SYNC and message.from_user.id == OWNER_ID and current_currency():
+        from clicksync.card_handlers import dashboard
+        text, markup = await dashboard()
+        text += f'\n\n📚 По всем записям, включая наличные · {fmt(user_balance)}'
+        rates = types.InlineKeyboardButton(text='💱 Общий баланс в других валютах', callback_data='ca:rates')
+        markup.inline_keyboard.append([rates])
+        await message.answer(text=text, reply_markup=markup)
+        return
+    await message.answer(text=_('ВАШ ТЕКУЩИЙ БАЛАНС:'))
 
     from telegram.settings_handlers import approx_in
     approx = await approx_in(user_balance)

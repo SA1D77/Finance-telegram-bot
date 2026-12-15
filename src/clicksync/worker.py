@@ -13,7 +13,7 @@ from datetime import date, datetime, timedelta
 from typing import Awaitable, Callable, Dict, Optional, Tuple
 
 from config import OWNER_ID, TELEGRAM
-from . import balance_queries, queries, settings
+from . import balance_queries, card_ledger, card_ui, queries, settings
 from .balance import BalanceRejected
 from .balance_texts import balances_text, card_name, review_text
 from .clickuz import ClickAdapter
@@ -141,20 +141,54 @@ async def check_balance(user_id: int, adapter_factory: Callable[[], Awaitable[Cl
     except Exception as failure:
         logger.exception('Balance check failed')
         error = f'внутренняя ошибка: {type(failure).__name__}'
-    await balance_queries.mark_balance(user_id, error)
+    manual = await balance_queries.mark_balance(user_id, error) or manual
     if error and (manual or previous is None or previous.last_balance_error != error):
         await notify(f'⚠️ Проверка баланса Click не удалась: {error}', None)
     if stored:
-        counts = await refresh_intervals(user_id)
-        if manual:
-            observed_at, snapshots = await balance_queries.latest_balances(user_id)
-            text = balances_text(observed_at, snapshots, settings.from_utc)
-            questions = len(await balance_queries.open_intervals(user_id, utc_now()))
-            text += f'\n\nНеясных изменений баланса: {questions}.' if questions else '\n\nНеясных изменений нет.'
-            if counts.get('waiting'):
-                text += f' Ждут отчёта Click: {counts["waiting"]}.'
-            await notify(text, {'inline_keyboard': [[{'text': '⚖️ Баланс карт', 'callback_data': 'cb:list'}]]})
+        try:
+            counts = await refresh_intervals(user_id)
+        except Exception as failure:
+            # A valid bank reply must remain available even if historical reconciliation failed.
+            logger.warning('Card reconciliation failed: %s', type(failure).__name__)
+            if manual:
+                when, snapshots = await balance_queries.latest_balances(user_id)
+                text = balances_text(when, snapshots, settings.from_utc)
+                await notify(text + '\n\n⚠️ Остаток получен, сверку завершить не удалось. Повторите /balance.', None)
+        else:
+            await _card_result(user_id, notify, manual, counts)
     return stored
+
+
+async def _card_result(user_id, notify, manual, counts):
+    observed_at, snapshots = await balance_queries.latest_balances(user_id)
+    key = None
+    if snapshots:
+        check = await card_ledger.compare(user_id)
+        key = await card_ledger.claim_notice(user_id, check, utc_now())
+        if not manual and not key:
+            return
+        text, markup = card_ui.report(check, prompt=bool(key))
+        if not check.cards:
+            text = balances_text(observed_at, snapshots, settings.from_utc) + '\n\n' + text
+    elif manual:
+        text = balances_text(observed_at, snapshots, settings.from_utc)
+        markup = {'inline_keyboard': [[card_ui.button('⚖️ Баланс карт', 'cb:list')]]}
+    else:
+        return
+    if manual:
+        questions = len(await balance_queries.open_intervals(user_id, utc_now()))
+        if questions:
+            text += f'\n\nНеясных изменений баланса · {questions}'
+        elif not snapshots and not counts.get('uncertain'):
+            text += '\n\nНеясных изменений нет.'
+        if counts.get('waiting'):
+            text += f'\nЖдут отчёта Click · {counts["waiting"]}'
+    sent = False
+    try:
+        sent = await notify(text, markup)
+    finally:
+        if key and not sent:
+            await card_ledger.release_notice(user_id, key)
 
 
 async def send_review(user_id: int, notify: Notifier, today: date) -> bool:
@@ -162,19 +196,30 @@ async def send_review(user_id: int, notify: Notifier, today: date) -> bool:
     claimed = await balance_queries.claim_review(user_id, today)
     if claimed is None:
         return False
-    now = utc_now()
-    asked = await balance_queries.open_intervals(user_id, now)
-    others = await balance_queries.other_intervals(user_id, now)
-    if not asked:
-        return True     # nothing to ask: the day counts as reviewed, no message
-    rows = [[{'text': f'❓ {card_name(i.last4, i.card)} {settings.from_utc(i.end_at):%d.%m}', 'callback_data': f'cb:v:{i.id}'}]
-            for i in asked[:8]]
-    rows.append([{'text': '⚖️ Все промежутки', 'callback_data': 'cb:list'}])
-    if not await notify(review_text(asked, others, settings.from_utc), {'inline_keyboard': rows}):
-        await balance_queries.release_review(user_id, today, claimed)
-        return False
-    await balance_queries.mark_intervals_notified(user_id, [i.id for i in asked])
-    return True
+    delivered = False
+    try:
+        now = utc_now()
+        active = await balance_queries.open_intervals(user_id, now)
+        # Uncertain periods need a warning, not a daily demand to invent an operation.
+        asked = [i for i in active if i.status == 'unexplained' or i.notified_at is None]
+        if not asked:
+            delivered = True
+            return True
+        asked.sort(key=lambda i: getattr(i, 'notified_at', None) is not None)
+        others = await balance_queries.other_intervals(user_id, now)
+        rows = []
+        for i in asked[:8]:
+            mark = '⚠️' if i.status == 'uncertain' else '❓'
+            label = f'{mark} {card_name(i.last4, i.card)} · {settings.from_utc(i.end_at):%d.%m %H:%M}'
+            rows.append([{'text': label, 'callback_data': f'cb:v:{i.id}'}])
+        rows.append([{'text': '⚖️ Все проверки', 'callback_data': 'cb:list'}])
+        delivered = await notify(review_text(asked, others, settings.from_utc), {'inline_keyboard': rows})
+        if delivered:
+            await balance_queries.mark_intervals_notified(user_id, [i.id for i in asked[:8]])
+        return delivered
+    finally:
+        if not delivered:
+            await balance_queries.release_review(user_id, today, claimed)
 
 
 async def run_once(user_id: int, adapter_factory: Callable[[], Awaitable[ClickAdapter]], notify: Notifier,
@@ -240,6 +285,16 @@ async def _user_currency(user_id: int) -> Optional[str]:
     return currency or BASE_CURRENCY or None
 
 
+async def _heartbeat(user_id: int) -> None:
+    """Keep reporting liveness while Click takes several minutes to prepare an export."""
+    while True:
+        try:
+            await queries.heartbeat(user_id)
+        except Exception as error:
+            logger.warning('Heartbeat failed: %s', type(error).__name__)
+        await asyncio.sleep(TICK)
+
+
 async def main() -> int:
     logging.basicConfig(level=logging.INFO)
     if OWNER_ID is None:
@@ -271,14 +326,23 @@ async def main() -> int:
             await port.start()
         return ClickAdapter(port, settings.profile(), download_dir=settings.DATA_DIR / 'reports',
                             step_delay=settings.STEP_DELAY, reply_timeout=settings.REPLY_TIMEOUT,
-                            file_timeout=settings.FILE_TIMEOUT)
+                            file_timeout=settings.FILE_TIMEOUT, on_month=lambda day: queries.mark_month(OWNER_ID, day))
 
     logger.info('Click sync worker started')
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(_heartbeat(OWNER_ID))
+        await _poll(client, adapter_factory, notify, review_at)
+
+
+async def _poll(client, adapter_factory, notify, review_at):
     while True:
         try:
             await queries.ensure_state(OWNER_ID)
-            await queries.heartbeat(OWNER_ID)
             state = await queries.get_state(OWNER_ID)
+            if state and state.balance_requested:
+                # A manual check should not wait behind a multi-month payment import.
+                await check_balance(OWNER_ID, adapter_factory, notify)
+                state = await queries.get_state(OWNER_ID)
             if is_due(state, utc_now(), settings.INTERVAL_MINUTES):
                 today = datetime.now(settings.zone()).date()
                 result = await run_once(OWNER_ID, adapter_factory, notify, today, await _user_currency(OWNER_ID))

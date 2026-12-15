@@ -166,7 +166,8 @@ def test_failed_dump_leaves_nothing(tmp_path):
     assert list(tmp_path.iterdir()) == []
 
 
-async def test_backup_task_sends_file(tmp_path, monkeypatch):
+@pytest.mark.parametrize('queued_chat', [USER_ID, -100000123, USER_ID + 1])
+async def test_backup_task_sends_file(tmp_path, monkeypatch, queued_chat):
     def fake_create(params, directory, now, pg_dump):
         path = Path(directory) / backup_dump.backup_name(now)
         with gzip.open(path, 'wb') as out:
@@ -185,7 +186,7 @@ async def test_backup_task_sends_file(tmp_path, monkeypatch):
     monkeypatch.setattr(backup_dump, 'create_backup', fake_create)
     monkeypatch.setattr('config.BACKUP_DIR', str(tmp_path))
 
-    path = await backup_tasks.run_backup(chat_id=USER_ID, bot=FakeBot(), now=datetime(2026, 10, 22, 3, 0))
+    path = await backup_tasks.run_backup(chat_id=queued_chat, bot=FakeBot(), now=datetime(2026, 10, 22, 3, 0))
 
     assert path.endswith('finance-2026-10-22_030000.sql.gz')
     assert sent[0][0] == USER_ID and sent[0][1] == 'finance-2026-10-22_030000.sql.gz' and 'restore.bat' in sent[0][2]

@@ -54,3 +54,33 @@ async def monthly_totals(user_id: int, since: datetime, until: datetime) -> Dict
     expense = func.coalesce(func.sum(case((Accounting.operation_type == OperationType.expenditure, Accounting.quantity))), 0)
     statement = _in_range(select(month, income, expense).group_by(month), user_id, since, until)
     return {(row.month.year, row.month.month): (Decimal(row[1]), Decimal(row[2])) for row in await _execute_select_rows(statement)}
+
+
+async def category_totals(user_id, since, until, income=False):
+    """Include archived categories in historical periods. IDs are used for drill-down, never names."""
+    direction = OperationType.income if income else OperationType.expenditure
+    amount = func.sum(Accounting.quantity).label('amount')
+    statement = _in_range(
+        select(Categories.id, Categories.name, amount, func.count().label('entries'))
+        .join(Categories, Categories.id == Accounting.category_id)
+        .where(Categories.user_id == user_id, Accounting.operation_type == direction)
+        .group_by(Categories.id, Categories.name)
+        .order_by(desc(amount), Categories.name, Categories.id),
+        user_id, since, until)
+    return await _execute_select_rows(statement)
+
+
+async def operation_page(user_id, since, until, *, income, recent, category_id, offset, size):
+    """A bounded page, total amount and count from the same snapshot, including identical purchases."""
+    direction = OperationType.income if income else OperationType.expenditure
+    statement = _in_range(
+        select(Accounting.created_at, Accounting.quantity, Accounting.comment, Categories.name.label('category'),
+               func.count().over().label('entries'), func.sum(Accounting.quantity).over().label('amount'))
+        .join(Categories, Categories.id == Accounting.category_id)
+        .where(Categories.user_id == user_id, Accounting.operation_type == direction), user_id, since, until)
+    if category_id:
+        statement = statement.where(Accounting.category_id == category_id)
+    if not recent:
+        statement = statement.order_by(Accounting.quantity.desc())
+    statement = statement.order_by(Accounting.created_at.desc(), Accounting.id).limit(size).offset(offset)
+    return await _execute_select_rows(statement)

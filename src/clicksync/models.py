@@ -4,9 +4,9 @@ Kept apart from `accounting`: a source transaction is what the source reported, 
 what the user decided to record. `delivery` links the two.
 """
 from sqlalchemy import (
-    BigInteger, Boolean, Column, Date, ForeignKey, Integer, Numeric, String, Text, TIMESTAMP, UniqueConstraint
+    BigInteger, Boolean, Column, Date, ForeignKey, Index, Integer, Numeric, String, Text, TIMESTAMP, UniqueConstraint
 )
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.dialects.postgresql import ARRAY, UUID
 
 from accounting.models import Accounting
 from timeutils import utc_now
@@ -50,7 +50,8 @@ class SyncPeriod(Base):
 
 class SourceTransaction(Base):
     __tablename__ = 'source_transactions'
-    __table_args__ = (UniqueConstraint('user_id', 'source', 'dedup_key', name='uq_source_transactions_key'),)
+    __table_args__ = (UniqueConstraint('user_id', 'source', 'dedup_key', name='uq_source_transactions_key'),
+                      Index('ix_source_owner_time', 'user_id', 'source', 'occurred_at'))
 
     id = Column(Integer, primary_key=True)
     user_id = Column(BigInteger, ForeignKey(User.id), nullable=False, index=True)
@@ -71,6 +72,9 @@ class SourceTransaction(Base):
     delivery = Column(String(12), nullable=False, default='new')
     accounting_id = Column(UUID(as_uuid=True), ForeignKey(Accounting.id, ondelete='SET NULL'), nullable=True)
     period_id = Column(Integer, ForeignKey(SyncPeriod.id, ondelete='SET NULL'), nullable=True)
+    # A complete report of its period no longer shows it (cancelled, or replaced by a corrected row that could
+    # not be matched with certainty): kept, but not offered for recording and not counted. NULL: present.
+    missing_at = Column(TIMESTAMP, nullable=True)
     first_seen_at = Column(TIMESTAMP, nullable=False, default=utc_now)
     updated_at = Column(TIMESTAMP, nullable=False, default=utc_now)
 
@@ -100,6 +104,7 @@ class SyncState(Base):
     sync_requested = Column(Boolean, nullable=False, default=False)   # "sync now" pressed in the bot
     heartbeat_at = Column(TIMESTAMP, nullable=True)     # the userbot process is alive
     last_started_at = Column(TIMESTAMP, nullable=True)
+    loading_month = Column(Date, nullable=True)
     last_finished_at = Column(TIMESTAMP, nullable=True)
     last_ok_at = Column(TIMESTAMP, nullable=True)
     last_error = Column(String(255), nullable=True)
@@ -110,6 +115,8 @@ class SyncState(Base):
     last_balance_at = Column(TIMESTAMP, nullable=True)          # last attempt, UTC
     last_balance_ok_at = Column(TIMESTAMP, nullable=True)
     last_balance_error = Column(String(255), nullable=True)
+    card_notice = Column(String(64), nullable=True)   # fingerprint of the last owner question
+    card_snoozed_until = Column(TIMESTAMP, nullable=True)
     last_review_on = Column(Date, nullable=True)                # local date of the last daily review sent
 
 
@@ -176,6 +183,20 @@ class BalanceSnapshot(Base):
     observed_at = Column(TIMESTAMP, nullable=False)      # UTC, copied from the observation
 
 
+class CardOpening(Base):
+    """Owner-confirmed card starting point. Never part of income, expenses or monthly turnover."""
+    __tablename__ = 'card_openings'
+    __table_args__ = (Index('ix_card_openings_owner', 'user_id', 'source', 'id'),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(BigInteger, ForeignKey(User.id), nullable=False)
+    source = Column(String(16), nullable=False)
+    snapshot_id = Column(Integer, ForeignKey(BalanceSnapshot.id), nullable=False)
+    previous_estimate = Column(SOURCE_MONEY, nullable=False)
+    confirmed_at = Column(TIMESTAMP, nullable=False)
+    revoked_at = Column(TIMESTAMP, nullable=True)
+
+
 class BalanceInterval(Base):
     """Two consecutive snapshots of one card in one currency and what the source transactions say about them."""
     __tablename__ = 'balance_intervals'
@@ -201,8 +222,10 @@ class BalanceInterval(Base):
     difference = Column(SOURCE_MONEY, nullable=True)     # closing - expected, before the owner's explanations
     explained = Column(SOURCE_MONEY, nullable=True)      # signed sum of explanations not matched to the source
     remaining = Column(SOURCE_MONEY, nullable=True)      # difference - explained
+    gap_options = Column(ARRAY(SOURCE_MONEY), nullable=True)  # distinct signed residuals if the amount is uncertain
     status = Column(String(12), nullable=False, default='waiting')
     reason = Column(Text, nullable=True)                 # why uncertain / a note on how it fits
+    payment_digest = Column(String(64), nullable=True)
     computed_at = Column(TIMESTAMP, nullable=True)
     unresolved = Column(Boolean, nullable=False, default=False)     # "Не помню": kept open, not asked again
     snoozed_until = Column(TIMESTAMP, nullable=True)     # "Проверить позже"

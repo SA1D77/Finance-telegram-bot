@@ -1,5 +1,7 @@
 """Import of pasted / forwarded bank payment notifications: one card per payment, the user picks categories."""
+from collections import Counter
 from datetime import datetime
+from uuid import UUID, uuid4
 from decimal import Decimal
 from html import escape
 from typing import Any, Dict, List, Optional
@@ -8,18 +10,19 @@ from aiogram import F, Router, types
 from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 
+from accounting.matching import card_suffix, merchant_key
 from accounting.models import OperationType
 from budgets.notify import schedule_budget_check
 from config import currencies_active
 from currency.rates import RateUnavailable, convert, get_rate
 from i18n import _
-from middleware.accounting import _add_operation, _get_category, _show_all_categories, kind_of
+from middleware.accounting import _get_category, _show_all_categories, kind_of
 from money import current_currency, fmt
 from telegram import buttons
 from telegram.validation import checked_amount, parse_category_id
 from timeutils import local_now, to_local, to_utc_naive
 from .parser import looks_like_statement, parse_statement
-from .queries import already_imported, category_for_merchant
+from .queries import already_imported, category_for_merchant, save_payment
 
 router = Router(name='statements')
 
@@ -31,6 +34,7 @@ async def _prepare(user_id: int, text: str) -> Dict[str, Any]:
     items: List[Dict[str, Any]] = []
     failed = duplicates = unconverted = 0
     base = current_currency()
+    occurrences = Counter()
     for payment in parse_statement(text):
         if payment.failed:
             failed += 1
@@ -38,7 +42,10 @@ async def _prepare(user_id: int, text: str) -> Dict[str, Any]:
         when_local = payment.when or local_now().replace(tzinfo=None, second=0, microsecond=0)
         created_at = to_utc_naive(when_local)
         amount, original = payment.amount, None
-        if payment.currency and base and payment.currency != base and currencies_active():
+        if payment.currency and base and payment.currency != base:
+            if not currencies_active():
+                unconverted += 1
+                continue
             try:
                 rate = await get_rate(payment.currency, base, when_local.date(), local_now().date())
             except RateUnavailable:
@@ -49,10 +56,18 @@ async def _prepare(user_id: int, text: str) -> Dict[str, Any]:
         amount = checked_amount(amount)
         if amount is None:
             continue
-        if await already_imported(user_id, amount, created_at, payment.merchant):
+        op = OperationType.income if payment.income else OperationType.expenditure
+        card = card_suffix(payment.card)
+        key = (created_at.replace(second=0, microsecond=0), op, payment.amount, payment.currency or base,
+               card, merchant_key(payment.merchant))
+        occurrences[key] += 1
+        if await already_imported(user_id, payment.amount if original else amount, created_at, payment.merchant,
+                                  operation_type=op, card=card, currency=payment.currency or base, base=base,
+                                  occurrence=occurrences[key]):
             duplicates += 1
             continue
-        items.append({'type': 'income' if payment.income else 'expenditure', 'amount': str(amount),
+        items.append({'type': op.name, 'amount': str(amount), 'card': card, 'base': base,
+                      'occurrence': occurrences[key], 'operation_id': uuid4().hex,
                       'merchant': payment.merchant, 'created_at': created_at.isoformat(), 'original': original})
     return {'items': items, 'index': 0, 'saved': 0, 'skipped': 0,
             'failed': failed, 'duplicates': duplicates, 'unconverted': unconverted}
@@ -60,6 +75,13 @@ async def _prepare(user_id: int, text: str) -> Dict[str, Any]:
 
 def _button(text: str, data: str) -> types.InlineKeyboardButton:
     return types.InlineKeyboardButton(text=text, callback_data=data)
+
+
+def _bound_markup(batch, rows):
+    """A second tap on an older screen must not act on the next item or on a newer statement."""
+    token = batch['items'][batch['index']]['operation_id']
+    bound = [[b.model_copy(update={'callback_data': f'{b.callback_data}:{token}'}) for b in row] for row in rows]
+    return types.InlineKeyboardMarkup(inline_keyboard=bound)
 
 
 async def _card(user_id: int, batch: Dict[str, Any]):
@@ -72,6 +94,10 @@ async def _card(user_id: int, batch: Dict[str, Any]):
     text += f"\n{sign} <b>{fmt(item['amount'])}</b>"
     if item.get('original'):
         text += f" ({fmt(item['original']['amount'], item['original']['currency'])})"
+    if item.get('card'):
+        text += f"\n💳 ••••{item['card']}"
+    if item.get('occurrence', 1) > 1:
+        text += '\n⚠️ ' + _('Похожий платёж в ту же минуту. Проверьте перед записью.')
     if item.get('merchant'):
         text += f"\n🔹 {escape(item['merchant'])}"
     text += f'\n🕘 {when}\n\n' + _('Введите категорию')
@@ -86,7 +112,7 @@ async def _card(user_id: int, batch: Dict[str, Any]):
     rows += buttons.category_grid(categories, 'st:cat:')
     rows.append([_button(_('⏭ Пропустить'), 'st:skip'), _button(_('📦 Все остальные сюда'), 'st:bulk')])
     rows.append([_button(_('⏹ Закончить'), 'st:stop')])
-    return text, types.InlineKeyboardMarkup(inline_keyboard=rows)
+    return text, _bound_markup(batch, rows)
 
 
 def _summary(batch: Dict[str, Any]) -> str:
@@ -116,15 +142,20 @@ async def statement_received(message: types.Message, state: FSMContext):
 
 async def _batch(callback_query: types.CallbackQuery, state: FSMContext) -> Optional[Dict[str, Any]]:
     batch = (await state.get_data()).get(KEY)
-    if not batch or batch['index'] >= len(batch['items']):
+    token = callback_query.data.rsplit(':', 1)[-1]
+    if (not batch or batch['index'] >= len(batch['items']) or
+            token != batch['items'][batch['index']].get('operation_id')):
         await callback_query.answer(text=_('Эта кнопка устарела. Отправьте операцию ещё раз.'), show_alert=True)
         return None
     return batch
 
 
-async def _save(user_id: int, item: Dict[str, Any], category_id: int) -> None:
+async def _save(user_id: int, item: Dict[str, Any], category_id: int) -> bool:
     original = item.get('original') or {}
-    await _add_operation(
+    if 'operation_id' not in item:  # a pending prompt saved by a version without stable IDs
+        return False
+    return await save_payment(
+        operation_id=UUID(item['operation_id']), card_last4=item['card'], occurrence=item['occurrence'], base=item['base'],
         user_id=user_id, category_id=category_id, quantity=Decimal(item['amount']),
         operation_type=OperationType[item['type']], comment=item.get('merchant'),
         created_at=datetime.fromisoformat(item['created_at']),
@@ -148,7 +179,7 @@ async def _next(callback_query: types.CallbackQuery, state: FSMContext, batch: D
 
 
 async def _own_category(callback_query: types.CallbackQuery, prefix: str):
-    category_id = parse_category_id(callback_query.data, prefix=prefix)
+    category_id = parse_category_id(callback_query.data.rsplit(':', 1)[0], prefix=prefix)
     category = await _get_category(category_id=category_id, user_id=callback_query.from_user.id) if category_id else None
     if category is None:
         await callback_query.answer(text=_('Мне кажется или такой категории нет?'), show_alert=True)
@@ -163,12 +194,12 @@ async def category_chosen(callback_query: types.CallbackQuery, state: FSMContext
     category = await _own_category(callback_query, 'st:cat:')
     if category is None:
         return
-    await _save(callback_query.from_user.id, batch['items'][batch['index']], category.id)
-    batch['saved'] += 1
+    saved = await _save(callback_query.from_user.id, batch['items'][batch['index']], category.id)
+    batch['saved' if saved else 'skipped'] += 1
     await _next(callback_query, state, batch)
 
 
-@router.callback_query(F.data == 'st:skip')
+@router.callback_query(F.data.regexp(r'^st:skip(?::|$)'))
 async def skip(callback_query: types.CallbackQuery, state: FSMContext):
     batch = await _batch(callback_query, state)
     if batch is None:
@@ -177,7 +208,7 @@ async def skip(callback_query: types.CallbackQuery, state: FSMContext):
     await _next(callback_query, state, batch)
 
 
-@router.callback_query(F.data == 'st:bulk')
+@router.callback_query(F.data.regexp(r'^st:bulk(?::|$)'))
 async def bulk_menu(callback_query: types.CallbackQuery, state: FSMContext):
     batch = await _batch(callback_query, state)
     if batch is None:
@@ -185,11 +216,11 @@ async def bulk_menu(callback_query: types.CallbackQuery, state: FSMContext):
     kind = kind_of(OperationType[batch['items'][batch['index']]['type']])
     categories = await _show_all_categories(callback_query.from_user.id, kind)
     rows = buttons.category_grid(categories, 'st:all:') + [[_button(_('⬅️ Назад'), 'st:back')]]
-    await callback_query.message.edit_reply_markup(reply_markup=types.InlineKeyboardMarkup(inline_keyboard=rows))
+    await callback_query.message.edit_reply_markup(reply_markup=_bound_markup(batch, rows))
     await callback_query.answer()
 
 
-@router.callback_query(F.data == 'st:back')
+@router.callback_query(F.data.regexp(r'^st:back(?::|$)'))
 async def back(callback_query: types.CallbackQuery, state: FSMContext):
     batch = await _batch(callback_query, state)
     if batch is None:
@@ -214,8 +245,8 @@ async def bulk_apply(callback_query: types.CallbackQuery, state: FSMContext):
     others = []
     for item in remaining:
         if item['type'] == kind:
-            await _save(user_id, item, category.id)
-            batch['saved'] += 1
+            saved = await _save(user_id, item, category.id)
+            batch['saved' if saved else 'skipped'] += 1
         else:
             others.append(item)
     batch['items'] = batch['items'][:batch['index']] + others
@@ -223,7 +254,7 @@ async def bulk_apply(callback_query: types.CallbackQuery, state: FSMContext):
     await _next(callback_query, state, batch)
 
 
-@router.callback_query(F.data == 'st:stop')
+@router.callback_query(F.data.regexp(r'^st:stop(?::|$)'))
 async def stop(callback_query: types.CallbackQuery, state: FSMContext):
     batch = await _batch(callback_query, state)
     if batch is None:

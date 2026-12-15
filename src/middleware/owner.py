@@ -27,6 +27,12 @@ class AccessMiddleware(BaseMiddleware):
         user: Optional[User] = data.get('event_from_user')
         if user is None or user.is_bot:
             return None
+        # In both modes even the owner may only use the bot in their own direct chat.
+        chat = data.get('event_chat')
+        if chat is not None and (chat.type != 'private' or chat.id != user.id):
+            return None
+        if chat is None and getattr(event, 'callback_query', None) is not None:
+            return None  # inline callback with no private message
         if user.id != self.owner_id and not self.public:
             return None
         data['is_owner'] = user.id == self.owner_id
